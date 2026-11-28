@@ -1,4 +1,5 @@
 import { ToolCallNode } from '@/lib/agent-types'
+import { toolCardLabel } from '@/lib/code-mode'
 import { COLORS, withAlpha } from '@/lib/colors'
 import { TOOL_MAX_CARD_W, TOOL_DRAW } from '@/lib/canvas-constants'
 import { truncateText } from './draw-misc'
@@ -19,7 +20,7 @@ export function drawToolCalls(
     ctx.globalAlpha = tool.opacity
 
     ctx.font = `${TOOL_DRAW.fontSize}px monospace`
-    const toolLabel = `${tool.toolName}: ${tool.args}`
+    const toolLabel = toolCardLabel(tool)
     const label = truncateText(ctx, toolLabel, TOOL_MAX_CARD_W - 12)
     const textWidth = Math.min(measureTextCached(ctx, label) + 12, TOOL_MAX_CARD_W)
     const cardW = Math.max(60, textWidth)

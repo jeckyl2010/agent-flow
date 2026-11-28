@@ -97,6 +97,31 @@ Some things neither source states. These are the places to look first when Claud
   All of it is read from the text Claude Code 2.1.322 writes. Between turns, the time horizon
   counts a main-agent MCP call in the background as tools at work, not waiting for you, until its
   notification or the session's end (`time-horizon.ts`).
+- **What a turn left running**: Claude Code's Stop hook lists the main conversation's background
+  tasks as its turn ends (`background_tasks`: shells, monitors, which are `monitor` since 2.1.329,
+  MCP tasks, subagents, workflows). The host sends it on as `background_tasks`, from the command
+  hook's Stop or the mod's `BackgroundTasks`, and the time horizon counts the time to the next turn
+  as subagents' or tools' while any is running. Each list replaces the last; an empty one says it
+  all ended.
+- **A skill's inline shell commands** (mod only, 2.1.332): `PreSkillShellCommand` fires as a skill
+  or command loads, before its `!` commands run. No tool call runs them and nothing says when they
+  end, so each is sent as a shell call that has ended by then, or refused where a hook refused it.
+  The mod reads it through its `classic.*` hook, not by name: naming an event an older engine
+  doesn't know refuses the whole module. `pnpm run setup` doesn't add it to settings.json, as a
+  settings file naming it opens a dialog at start on 2.1.331 and older.
+- **Code Mode** (2.1.323+, experimental, `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`): the model
+  writes a script and runs it with one `REPL` call, and the script calls the tools. The mod's
+  `tool.call` hook hears each of those calls under its own name while the script runs, but only a
+  matcher that spells `REPL` hears the script, so the mod has a second hook for it. Nothing in the
+  API links a call to its script: the mod keeps the scripts running in each agent's loop and sends
+  a call made while one runs with `script_tool_use_id`, and a script's end with its `toolsUsed`.
+  The host passes both on with the call's own `toolUseId`; the web app ends such a call by its id,
+  not as the oldest call of its tool (a script runs one tool many times at once), and draws it out
+  of the script's card (`code-mode.ts`, `resolveEdgeSource`). Without the mod, a script is one
+  `REPL` call: what the transcript records of the calls inside it hasn't been read yet.
+- **Credentials** (mod only): the mod masks what it sends, its texts and its tool input's text
+  values, with `$.session.redact` (2.1.332), as Claude Code masks its own logs. Older engines, and
+  a text over its limit, send it as it was. The transcript path sends it unmasked.
 - **A refusal without asking** (mod only): a call whose check asked, that no dialog showed for
   and that was refused, is sent `unasked` (`permissions.denyInsteadOfPrompting`, 2.1.319, or a
   session nobody can be asked in).

@@ -42,7 +42,8 @@ export function snapVisualState(state: SimulationState, targetTime: number): Sim
   // Filter edges: only keep edges where both endpoints are visible
   const newEdges = state.edges
     .map(e => {
-      const fromAgent = newAgents.get(e.from)
+      // A Code Mode script's calls come from its card, not its agent
+      const fromAgent = newAgents.get(e.from) ?? newToolCalls.get(e.from)
       const toAgent = newAgents.get(e.to)
       const toTool = newToolCalls.get(e.to)
       const fromVisible = fromAgent && fromAgent.opacity > MIN_VISIBLE_OPACITY

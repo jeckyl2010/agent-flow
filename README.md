@@ -85,6 +85,9 @@ and transcripts only let Agent Flow guess. With it you get:
   calls were read-only, which were blocked before they ran (and which were refused without
   asking anyone, as `permissions.denyInsteadOfPrompting` does), and why a turn was refused
 - what each compaction's summary cost, and what a resumed conversation's cache cost to rebuild
+- Code Mode scripts (experimental): a script's card and the tool calls it makes, flying out of it
+- a skill's inline shell commands as it loads
+- keys and tokens masked in what it sends, as Claude Code masks its own logs
 - a notification for a refused turn, a failed subagent, or a rate limit 90% used (turn it off
   with the mod's **Notifications** option in `/config`)
 

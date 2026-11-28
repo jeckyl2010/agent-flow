@@ -266,6 +266,15 @@ export interface ToolCallNode {
    *  it stays `running` until its task notification ends it, while its agent works on */
   background?: boolean
   taskId?: string
+  /** The call's tool_use_id, where the canvas tells calls apart by it: a Code Mode script and the
+   *  calls it made (the bridge mod) */
+  toolUseId?: string
+  /** A call a Code Mode script made: its REPL call's tool_use_id. It flies out of the script's card */
+  script?: string
+  /** A Code Mode script's REPL call: how many calls it has made so far */
+  scriptCalls?: number
+  /** A Code Mode script's REPL call: the tools it called, as its result lists them */
+  toolsUsed?: string[]
   x: number
   y: number
   startTime: number
@@ -379,6 +388,7 @@ export interface SimulationEvent {
     | 'turn_failed'
     | 'tool_background_end'
     | 'workflow_status'
+    | 'background_tasks'
   payload: Record<string, unknown>
   sessionId?: string
 }

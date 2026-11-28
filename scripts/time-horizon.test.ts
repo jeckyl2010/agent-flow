@@ -76,11 +76,11 @@ test('a session picked up mid-turn counts its activity as a turn', () => {
 
 test('the cache lasts its TTL from the start of the request that last used it', () => {
   const opus = (time: number, usage: Record<string, number>, stopReason = 'tool_use') =>
-    ev(time, 'model_step', { stopReason, model: 'claude-opus-5-5', usage: { output_tokens: 755, ...usage } })
-  // Opus 5.5 in EcoLogits: 75.5 tokens/s and 3.43 s to the first token, so 755 tokens took 13.43 s
+    ev(time, 'model_step', { stopReason, model: 'claude-opus-5-5', usage: { output_tokens: 786, ...usage } })
+  // Opus 5.5 in EcoLogits 0.12.0: 131 tokens/s and 2.27 s to the first token, so 786 tokens took 8.27 s
   let h = timeHorizon([spawn, opus(100, { cache_creation_input_tokens: 5000, cache_creation_1h_input_tokens: 5000 })], 100)
   assert.equal(h.cache?.ttl, 3600)
-  assert.ok(Math.abs(h.cache!.expiresAt - (100 - 13.43 + 3600)) < 1e-9)
+  assert.ok(Math.abs(h.cache!.expiresAt - (100 - 8.27 + 3600)) < 1e-9)
   assert.equal(h.cache?.tokens, 5000)
   assert.equal(h.cache?.model, 'claude-opus-5-5')
 
@@ -90,7 +90,7 @@ test('the cache lasts its TTL from the start of the request that last used it', 
     opus(400, { cache_read_input_tokens: 5000 }),
   ], 400)
   assert.equal(h.cache?.ttl, 3600)
-  assert.ok(Math.abs(h.cache!.expiresAt - (400 - 13.43 + 3600)) < 1e-9)
+  assert.ok(Math.abs(h.cache!.expiresAt - (400 - 8.27 + 3600)) < 1e-9)
 
   // A 5-minute write
   h = timeHorizon([spawn, opus(50, { cache_creation_input_tokens: 800 })], 50)
@@ -199,4 +199,20 @@ test('durations read as m:ss or h:mm:ss', () => {
   assert.equal(formatDuration(65), '1:05')
   assert.equal(formatDuration(3723.9), '1:02:03')
   assert.equal(formatDuration(-4), '0:00')
+})
+
+test('between turns, what the Stop hook listed as left running is what you wait on', () => {
+  const h = timeHorizon([
+    spawn,
+    ev(0, 'message', { role: 'user' }),
+    step(10, 'end_turn'),                                                         // 0-10 thinking
+    ev(10, 'background_tasks', { tasks: [{ type: 'shell', status: 'running' }, { type: 'monitor', status: 'running' }] }),
+    ev(40, 'message', { role: 'user' }),                                         // 10-40 tools: a dev server and a monitor
+    step(50, 'end_turn'),                                                         // 40-50 thinking
+    ev(50, 'background_tasks', { tasks: [{ type: 'workflow', status: 'running' }, { type: 'shell', status: 'completed' }] }),
+    ev(70, 'message', { role: 'user' }),                                         // 50-70 subagents: a workflow
+    step(80, 'end_turn'),                                                         // 70-80 thinking
+    ev(80, 'background_tasks', { tasks: [] }),                                    // 80-100 waiting: it all ended
+  ], 100)
+  assert.deepEqual(h.totals, { thinking: 30, tools: 30, subagents: 20, permission: 0, waiting: 20 })
 })

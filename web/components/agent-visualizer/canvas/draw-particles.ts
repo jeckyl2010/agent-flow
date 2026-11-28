@@ -2,7 +2,7 @@ import { Agent, ToolCallNode, Particle, Edge, BEAM, FX } from '@/lib/agent-types
 import { COLORS } from '@/lib/colors'
 import { PARTICLE_DRAW } from '@/lib/canvas-constants'
 import { alphaHex } from '@/lib/utils'
-import { bezierPoint, resolveEdgeTarget, computeControlPoints } from './draw-edges'
+import { bezierPoint, resolveEdgeSource, resolveEdgeTarget, computeControlPoints } from './draw-edges'
 import { getGlowSprite } from './render-cache'
 
 /** Pre-build edge lookup map. Call once per frame, pass to drawParticles. */
@@ -24,7 +24,7 @@ export function drawParticles(
     const edge = edgeMap.get(particle.edgeId)
     if (!edge) continue
 
-    const fromAgent = agents.get(edge.from)
+    const fromAgent = resolveEdgeSource(edge, agents, toolCalls)
     if (!fromAgent) continue
 
     const target = resolveEdgeTarget(edge, agents, toolCalls)

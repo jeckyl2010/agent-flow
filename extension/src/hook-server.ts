@@ -66,6 +66,14 @@ interface HookPayload {
   /** PostToolUse (mod only): an MCP call that returned before its result, which goes on in the
    *  background as a task (2.1.319); BackgroundToolEnd brings the result */
   task_id?: string
+  /** PreToolUse, PostToolUse and PostToolUseFailure (mod only): the Code Mode script, by its REPL
+   *  call's tool_use_id, that made this call */
+  script_tool_use_id?: string
+  /** PostToolUse of a REPL call (mod only): the tools its script called */
+  tools_used?: string[]
+  /** Stop (a command hook's) and BackgroundTasks (mod): what the main conversation left running
+   *  as its turn ended, shells, monitors (`monitor` since 2.1.329), MCP tasks, subagents, workflows */
+  background_tasks?: Array<{ id?: string; type?: string; status?: string }>
   // BackgroundToolEnd and WorkflowStatus (mod only): how the background task ended, from its
   // notification; WorkflowStatus's run (stopped or paused, 2.1.321) is `workflow_run_id`
   summary?: string
@@ -170,6 +178,20 @@ interface SessionHookState {
   usageTotals: Map<string, UsageTotals>
   /** A resume was shown: the command hook and the mod both report it */
   isResumeShown: boolean
+}
+
+/** The most tools a Code Mode script's end lists */
+const TOOLS_USED_MAX = 20
+
+/** A call's own id and the Code Mode script that made it, for the calls the canvas tells apart by
+ *  them: a script's REPL call and the calls it made, which can be many of one tool at once */
+function scriptFields(payload: HookPayload): { toolUseId?: string; script?: string } {
+  const isScript = payload.tool_name === 'REPL'
+  if (!isScript && !payload.script_tool_use_id) return {}
+  return {
+    ...(payload.tool_use_id ? { toolUseId: payload.tool_use_id } : {}),
+    ...(payload.script_tool_use_id ? { script: payload.script_tool_use_id } : {}),
+  }
 }
 
 export class HookServer implements vscode.Disposable {
@@ -339,6 +361,9 @@ export class HookServer implements vscode.Disposable {
       case 'BackgroundToolEnd':
         this.handleBackgroundToolEnd(payload)
         break
+      case 'BackgroundTasks':
+        this.handleBackgroundTasks(payload)
+        break
       case 'WorkflowStatus':
         this.handleWorkflowStatus(payload)
         break
@@ -426,6 +451,7 @@ export class HookServer implements vscode.Disposable {
         tool: toolName,
         args,
         preview: `${toolName}: ${args}`.slice(0, PREVIEW_MAX),
+        ...scriptFields(payload),
       },
     }, payload.session_id)
   }
@@ -450,6 +476,8 @@ export class HookServer implements vscode.Disposable {
         ...(discovery ? { discovery } : {}),
         ...(payload.read_only === true ? { readOnly: true } : {}),
         ...(payload.background === true ? { background: true, ...(payload.task_id ? { taskId: payload.task_id } : {}) } : {}),
+        ...scriptFields(payload),
+        ...(Array.isArray(payload.tools_used) ? { toolsUsed: payload.tools_used.slice(0, TOOLS_USED_MAX) } : {}),
       },
     }, payload.session_id)
   }
@@ -504,6 +532,7 @@ export class HookServer implements vscode.Disposable {
         ...(payload.read_only === true ? { readOnly: true } : {}),
         ...(payload.blocked === true ? { blocked: true } : {}),
         ...(payload.unasked === true ? { unasked: true } : {}),
+        ...scriptFields(payload),
       },
     }, payload.session_id)
   }
@@ -659,6 +688,21 @@ export class HookServer implements vscode.Disposable {
       time: this.elapsedSeconds(payload.session_id),
       type: 'agent_complete',
       payload: { name: ORCHESTRATOR_NAME },
+    }, payload.session_id)
+    this.handleBackgroundTasks(payload)
+  }
+
+  /** What the main conversation left running as its turn ended, as Claude Code listed it: the
+   *  time horizon counts the time until its next turn as theirs */
+  private handleBackgroundTasks(payload: HookPayload): void {
+    if (!Array.isArray(payload.background_tasks)) return
+    const tasks = payload.background_tasks
+      .filter(t => t && typeof t.type === 'string')
+      .map(t => ({ type: t.type, ...(t.status ? { status: t.status } : {}), ...(t.id ? { id: t.id } : {}) }))
+    this.emit({
+      time: this.elapsedSeconds(payload.session_id),
+      type: 'background_tasks',
+      payload: { agent: ORCHESTRATOR_NAME, tasks },
     }, payload.session_id)
   }
 
