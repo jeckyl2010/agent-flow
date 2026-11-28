@@ -122,7 +122,8 @@ function cleanupFaded(
   // Remove orphaned edges whose endpoints no longer exist
   const beforeLen = filteredEdges.length
   filteredEdges = filteredEdges.filter(e => {
-    const fromExists = newAgents.has(e.from)
+    // A Code Mode script's calls come from its card, not its agent
+    const fromExists = newAgents.has(e.from) || newToolCalls.has(e.from)
     if (!fromExists) return false
     const toExists = newAgents.has(e.to) || newToolCalls.has(e.to)
     return toExists

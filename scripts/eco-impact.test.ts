@@ -19,38 +19,55 @@ function assertMatches(actual: EcoImpacts | undefined, expected: Ref) {
   })
 }
 
-test('matches EcoLogits for Opus 5.5 at the world mix (its calculator: 4.53 kWh, 2.14 kgCO2eq, 20.5 L)', () => {
+test('matches EcoLogits for Opus 5.5 at the world mix (its calculator: 4.40 kWh, 2.05 kgCO2eq, 19.9 L)', () => {
   const impacts = llmImpacts('claude-opus-5-5', 1_000_000, 1, 'WOR')
   assertMatches(impacts, [
-    [3.104792800774164, 5.947602906940018],
-    [1.4918979047114935, 2.7947293482662428],
-    [3.906858941404565e-06, 3.945208449736742e-06],
-    [8.905599795430255, 16.260233821091937],
-    [12.503826654508591, 28.455210497192713],
+    [2.9773398881555737, 5.814303530439841],
+    [1.404255189979586, 2.704407257602043],
+    [2.2677737656742913e-06, 2.306044405208706e-06],
+    [8.205946268455644, 15.545454907409274],
+    [11.990539865903015, 27.817464185475917],
   ])
-  assert.equal(midpoint(impacts!.energy).toFixed(2), '4.53')
-  assert.equal(midpoint(impacts!.gwp).toFixed(2), '2.14')
-  assert.equal(midpoint(impacts!.wcf).toFixed(1), '20.5')
+  assert.equal(midpoint(impacts!.energy).toFixed(2), '4.40')
+  assert.equal(midpoint(impacts!.gwp).toFixed(2), '2.05')
+  assert.equal(midpoint(impacts!.wcf).toFixed(1), '19.9')
 })
 
 test('matches EcoLogits for a dense model through its alias, in the USA', () => {
   assertMatches(llmImpacts('claude-haiku-4-5', 800), [
-    [5.02015056945229e-05, 0.0001309739273638615],
-    [2.156688153203016e-05, 5.4885223164779476e-05],
-    [1.3206266575977885e-10, 2.671380952888758e-10],
-    [0.0005150906554203801, 0.0013263645731711648],
-    [0.00016322347152736375, 0.000524997958454682],
+    [4.689854707183771e-05, 0.00012406498639163928],
+    [1.9539664920340346e-05, 5.071430762079799e-05],
+    [8.930461296168314e-11, 1.8159212670440314e-10],
+    [0.00047350374421661917, 0.0012402549356884114],
+    [0.00015248434398034406, 0.0004973040503730847],
   ])
 })
 
 test('requests figured together equal the sum of each', () => {
   // EcoLogits for 120, 900 and 3000 output tokens, summed
   assertMatches(llmImpacts('claude-fable-5-1', 4020, 3), [
-    [0.03702031391366862, 0.08314279103863373],
-    [0.015206953008036862, 0.03293643321487345],
-    [5.833552347061093e-08, 6.288089359127623e-08],
-    [0.37102274910752286, 0.8178757564850349],
-    [0.12036659200604452, 0.33327087638017056],
+    [0.03611000661833763, 0.08219072652792057],
+    [0.01464824480680085, 0.03236167354004454],
+    [4.6551250083434444e-08, 5.109250503052385e-08],
+    [0.3595612465627864, 0.8060096933347898],
+    [0.11740684976634473, 0.32945460596283044],
+  ])
+})
+
+test('matches EcoLogits for the models 0.12.0 added: Fable 5.2 and Haiku 5.5, in the USA', () => {
+  assertMatches(llmImpacts('claude-fable-5-2', 2000), [
+    [0.01497662609376764, 0.033344939763422336],
+    [0.005941766650081858, 0.013002546424697125],
+    [1.182428459996219e-08, 1.363448191210666e-08],
+    [0.14743748128355066, 0.32539705144063324],
+    [0.04869449370039034, 0.13366038304675099],
+  ])
+  assertMatches(llmImpacts('claude-haiku-5-5', 2000), [
+    [0.0001108745538168404, 0.00029683426817443876],
+    [4.4938411854128935e-05, 0.00011873955942012523],
+    [1.4077598393500548e-10, 2.8895161044130267e-10],
+    [0.001103533088405624, 0.0029345212461943273],
+    [0.00036049376064843154, 0.0011898351674072861],
   ])
 })
 
@@ -58,6 +75,8 @@ test('model IDs find the most specific entry', () => {
   assert.equal(findModel('claude-opus-5-5')?.name, 'claude-opus-5-5')
   assert.equal(findModel('claude-opus-5-5[1m]')?.name, 'claude-opus-5-5')
   assert.equal(findModel('claude-opus-5')?.name, 'claude-opus-5')
+  assert.equal(findModel('claude-fable-5-2')?.name, 'claude-fable-5-2')
+  assert.equal(findModel('claude-haiku-5-5')?.name, 'claude-haiku-5-5')
   assert.equal(findModel('claude-opus-5.5')?.name, 'claude-opus-5-5') // a gateway's dotted spelling
   assert.equal(findModel('claude-opus-4.8')?.name, 'claude-opus-4-8')
   assert.equal(findModel('claude-sonnet-4-5-20250929')?.name, 'claude-sonnet-4-5-20250929')

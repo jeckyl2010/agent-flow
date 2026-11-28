@@ -1,4 +1,4 @@
-import type { EngineInterface, Register, SessionRateLimit, TurnStepServerToolUse } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepServerToolUse } from 'claude-code'
 
 /**
  * Sends this session's events to a running Agent Flow (VS Code extension, `pnpm run dev` or
@@ -172,6 +172,15 @@ async function readInference($: EngineInterface): Promise<Inference> {
   return { platform: 'anthropic', ...via(gatewayHost(await $.env.get('ANTHROPIC_BASE_URL'), /^api\.anthropic\.com$/)) }
 }
 
+/** Code Mode's tool, which runs the model's script. The types list only the tools of the session
+ *  that wrote them, so a session with Code Mode off has no `REPL` there: a matcher takes the name
+ *  as a string either way, and a RegExp wouldn't spell the whole name, as one must to hear it */
+const CODE_MODE_TOOL_NAME: string = 'REPL'
+const CODE_MODE_TOOL = CODE_MODE_TOOL_NAME as unknown as RegExp
+/** agent id ('' for the main loop) → the Code Mode scripts running in it, by tool_use_id, the
+ *  latest last: a tool call made while one runs is the script's */
+const scripts = new Map<string, string[]>()
+
 /** What /agent-flow reports */
 const stats = { sent: 0, failed: 0, dropped: 0, lastError: '' }
 
@@ -217,6 +226,7 @@ export const register: Register = (on, options) => {
     shownAsks.clear()
     backgroundMcp.clear()
     workflowTasks.clear()
+    scripts.clear()
     teammates.clear()
     statuses.clear()
     descriptions.clear()
@@ -234,52 +244,26 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     // A plugin's own $.tool.call is not the model's work
     if (next.origin.plugin !== 'engine') return next(e)
+    // A script's REPL call is the hook below's, should this one hear it too
+    if ((e.tool as string) === CODE_MODE_TOOL_NAME) return next(e)
+    return reportToolCall($, e, next)
+  })
 
-    const { tool, tool_use_id, agentId, ...rest } = e
-    const { consent: _consent, ...input } = rest as Record<string, unknown> // the person's words, not the tool's
-    const call = { tool_name: tool, tool_input: input, tool_use_id, ...agentFields(agentId) }
-    send($, { hook_event_name: 'PreToolUse', ...call })
-
+  // Code Mode (2.1.323+, experimental): the model writes a script and runs it with one REPL call,
+  // whose tool calls each come to the hook above under their own names, while it runs. Only a
+  // matcher that spells the name hears the REPL call itself. Its calls are sent with the script's
+  // tool_use_id, so the canvas hangs them under it
+  on('tool.call', { tool: CODE_MODE_TOOL }, async ($, e, next) => {
+    if (next.origin.plugin !== 'engine' || !e.tool_use_id) return next(e)
+    const key = e.agentId ?? ''
+    const running = scripts.get(key) ?? []
+    scripts.set(key, [...running, e.tool_use_id])
     try {
-      const ran = await next(e)
-      // Its permission check ran inside the call, so whether it was a read is known by its end
-      const ended = { ...call, ...(tool_use_id && readOnly.has(tool_use_id) ? { read_only: true } : {}) }
-      // An ask no dialog showed for, then refused, was refused without asking anyone. The refusal
-      // reaches this hook as a deny, or as the errored result a refused call gives the model
-      const isAskUnshown = !!tool_use_id && asks.has(tool_use_id) && !shownAsks.has(tool_use_id)
-      const isUnasked = isAskUnshown && (ran.deny !== undefined || (ran.isError === true && REFUSAL.test(ran.text ?? '')))
-      if (ran.deny !== undefined || isUnasked) {
-        // Refused before it ran (a deny rule, auto mode, a hook, a dialog's No): it did nothing
-        send($, {
-          hook_event_name: 'PostToolUseFailure', ...ended, error: ran.deny ?? ran.text ?? '', blocked: true,
-          ...(isUnasked ? { unasked: true } : {}),
-        })
-      } else if (ran.isError) {
-        send($, { hook_event_name: 'PostToolUseFailure', ...ended, error: ran.text ?? '' })
-      } else {
-        const text = ran.text ?? ''
-        const moved = tool.startsWith('mcp__') && tool_use_id ? MCP_BACKGROUND.exec(text) : null
-        if (moved && tool_use_id) backgroundMcp.set(tool_use_id, { tool, taskId: moved[1], agentId })
-        if (tool === 'Workflow') rememberWorkflow(ran.result, tool_use_id)
-        send($, {
-          hook_event_name: 'PostToolUse', ...ended, tool_response: text,
-          ...(moved ? { background: true, task_id: moved[1] } : {}),
-        })
-      }
-      return ran
-    } catch (error) {
-      send($, {
-        hook_event_name: 'PostToolUseFailure', ...call,
-        error: error instanceof Error ? error.message : String(error),
-        is_interrupt: next.signal.aborted,
-      })
-      throw error
+      return await reportToolCall($, e, next)
     } finally {
-      if (tool_use_id) {
-        asks.delete(tool_use_id)
-        readOnly.delete(tool_use_id)
-        shownAsks.delete(tool_use_id)
-      }
+      const left = (scripts.get(key) ?? []).filter(id => id !== e.tool_use_id)
+      if (left.length > 0) scripts.set(key, left)
+      else scripts.delete(key)
     }
   })
 
@@ -302,32 +286,60 @@ export const register: Register = (on, options) => {
     return verdict
   })
 
-  on('classic.PermissionRequest', async ($, e, next) => {
-    // The dialog's event names no call: it is the latest ask for this tool in this agent's loop
-    const asked = [...asks].reverse().find(([, a]) => a.tool === e.tool_name && a.agentId === e.agent_id)
-    if (asked) shownAsks.add(asked[0])
-    send($, {
-      hook_event_name: 'PermissionRequest',
-      tool_name: e.tool_name, tool_input: e.tool_input, ...agentFields(e.agent_id),
-      ...(asked ? {
-        tool_use_id: asked[0], reason: asked[1].reason, rule: asked[1].rule, ceiling: asked[1].ceiling,
-        hook: asked[1].hook, setting: asked[1].setting, decider: asked[1].decider,
-      } : {}),
-    })
-    return next(e)
-  })
-
-  // A resumed or forked conversation: how long it sat, and what re-caching its context costs once
-  // the prompt cache has lapsed, as Claude Code estimates it. Only the SessionStart hook says so
-  on('classic.SessionStart', async ($, e, next) => {
-    if ((e.source === 'resume' || e.source === 'fork') && e.seconds_since_last_response !== undefined) {
+  // The classic events, through one glob: an event named here that an older engine doesn't know
+  // would refuse the whole module (PreSkillShellCommand is 2.1.332's), and a glob loads on every
+  // engine. Each event this doesn't read goes on as it came
+  on('classic.*', async ($, e, next) => {
+    if (next.is('classic.PermissionRequest', e)) {
+      // The dialog's event names no call: it is the latest ask for this tool in this agent's loop
+      const asked = [...asks].reverse().find(([, a]) => a.tool === e.tool_name && a.agentId === e.agent_id)
+      if (asked) shownAsks.add(asked[0])
       send($, {
-        hook_event_name: 'SessionResume', session_id: e.session_id, source: e.source,
-        seconds_since_last_response: e.seconds_since_last_response,
-        ...(e.context_tokens !== undefined ? { context_tokens: e.context_tokens } : {}),
-        ...(e.prompt_cache_likely_expired !== undefined ? { prompt_cache_likely_expired: e.prompt_cache_likely_expired } : {}),
-        ...(e.estimated_cache_write_usd !== undefined ? { estimated_cache_write_usd: e.estimated_cache_write_usd } : {}),
+        hook_event_name: 'PermissionRequest',
+        tool_name: e.tool_name, tool_input: e.tool_input, ...agentFields(e.agent_id),
+        ...(asked ? {
+          tool_use_id: asked[0], reason: asked[1].reason, rule: asked[1].rule, ceiling: asked[1].ceiling,
+          hook: asked[1].hook, setting: asked[1].setting, decider: asked[1].decider,
+        } : {}),
       })
+    } else if (next.is('classic.SessionStart', e)) {
+      // A resumed or forked conversation: how long it sat, and what re-caching its context costs
+      // once the prompt cache has lapsed, as Claude Code estimates it. Only this hook says so
+      if ((e.source === 'resume' || e.source === 'fork') && e.seconds_since_last_response !== undefined) {
+        send($, {
+          hook_event_name: 'SessionResume', session_id: e.session_id, source: e.source,
+          seconds_since_last_response: e.seconds_since_last_response,
+          ...(e.context_tokens !== undefined ? { context_tokens: e.context_tokens } : {}),
+          ...(e.prompt_cache_likely_expired !== undefined ? { prompt_cache_likely_expired: e.prompt_cache_likely_expired } : {}),
+          ...(e.estimated_cache_write_usd !== undefined ? { estimated_cache_write_usd: e.estimated_cache_write_usd } : {}),
+        })
+      }
+    } else if (next.is('classic.Stop', e)) {
+      // What the main conversation left running as its turn ended: shells, monitors, MCP tasks,
+      // subagents and workflows (a monitor is `monitor`, not `shell`, since 2.1.329)
+      if (e.background_tasks) send($, { hook_event_name: 'BackgroundTasks', background_tasks: e.background_tasks })
+    } else if (next.is('classic.PreSkillShellCommand', e)) {
+      // A skill's or command's inline shell command, as it loads (2.1.332): no tool call runs it,
+      // and nothing says when it ends, so it is sent as a call that has ended by the time it runs,
+      // or as refused where a hook below refused it
+      const call = {
+        tool_name: e.tool_name, tool_input: { command: e.tool_input.command }, tool_use_id: e.tool_use_id,
+        skill: e.command_name, ...agentFields(e.agent_id),
+      }
+      send($, { hook_event_name: 'PreToolUse', ...call })
+      try {
+        const verdict = await next(e)
+        send($, verdict.block !== undefined
+          ? { hook_event_name: 'PostToolUseFailure', ...call, error: verdict.block, blocked: true }
+          : { hook_event_name: 'PostToolUse', ...call, tool_response: '' })
+        return verdict
+      } catch (error) {
+        send($, {
+          hook_event_name: 'PostToolUseFailure', ...call,
+          error: error instanceof Error ? error.message : String(error), is_interrupt: next.signal.aborted,
+        })
+        throw error
+      }
     }
     return next(e)
   })
@@ -591,6 +603,80 @@ function sendServerToolUse($: EngineInterface, use: TurnStepServerToolUse, agent
   }
 }
 
+/** Sends a tool call's start, then its end as it ran, was refused or failed */
+async function reportToolCall(
+  $: EngineInterface, e: ToolCallInput,
+  next: { (e: ToolCallInput): Promise<ToolCallResult>; readonly signal: AbortSignal },
+): Promise<ToolCallResult> {
+  const { tool, tool_use_id, agentId, ...rest } = e
+  const { consent: _consent, ...input } = rest as Record<string, unknown> // the person's words, not the tool's
+  // A call a Code Mode script made: the script still running in its agent's loop. Not one the model
+  // made itself beside the script, whose id is the API's own (`toolu_…`); a script's calls get ids
+  // of Claude Code's (`repl_…`, `toolu_cc_…`, as its OpenTelemetry events show them)
+  const isScript = (tool as string) === CODE_MODE_TOOL_NAME
+  const script = isScript || isModelCallId(tool_use_id) ? undefined : scripts.get(agentId ?? '')?.at(-1)
+  const call = {
+    tool_name: tool, tool_input: input, tool_use_id, ...agentFields(agentId),
+    ...(script ? { script_tool_use_id: script } : {}),
+  }
+  send($, { hook_event_name: 'PreToolUse', ...call })
+
+  try {
+    const ran = await next(e)
+    // Its permission check ran inside the call, so whether it was a read is known by its end
+    const ended = { ...call, ...(tool_use_id && readOnly.has(tool_use_id) ? { read_only: true } : {}) }
+    // An ask no dialog showed for, then refused, was refused without asking anyone. The refusal
+    // reaches this hook as a deny, or as the errored result a refused call gives the model
+    const isAskUnshown = !!tool_use_id && asks.has(tool_use_id) && !shownAsks.has(tool_use_id)
+    const isUnasked = isAskUnshown && (ran.deny !== undefined || (ran.isError === true && REFUSAL.test(ran.text ?? '')))
+    if (ran.deny !== undefined || isUnasked) {
+      // Refused before it ran (a deny rule, auto mode, a hook, a dialog's No): it did nothing
+      send($, {
+        hook_event_name: 'PostToolUseFailure', ...ended, error: ran.deny ?? ran.text ?? '', blocked: true,
+        ...(isUnasked ? { unasked: true } : {}),
+      })
+    } else if (ran.isError) {
+      send($, { hook_event_name: 'PostToolUseFailure', ...ended, error: ran.text ?? '' })
+    } else {
+      const text = ran.text ?? ''
+      const moved = tool.startsWith('mcp__') && tool_use_id ? MCP_BACKGROUND.exec(text) : null
+      if (moved && tool_use_id) backgroundMcp.set(tool_use_id, { tool, taskId: moved[1], agentId })
+      if (tool === 'Workflow') rememberWorkflow(ran.result, tool_use_id)
+      send($, {
+        hook_event_name: 'PostToolUse', ...ended, tool_response: text,
+        ...(moved ? { background: true, task_id: moved[1] } : {}),
+        ...(isScript ? scriptTools(ran.result) : {}),
+      })
+    }
+    return ran
+  } catch (error) {
+    send($, {
+      hook_event_name: 'PostToolUseFailure', ...call,
+      error: error instanceof Error ? error.message : String(error),
+      is_interrupt: next.signal.aborted,
+    })
+    throw error
+  } finally {
+    if (tool_use_id) {
+      asks.delete(tool_use_id)
+      readOnly.delete(tool_use_id)
+      shownAsks.delete(tool_use_id)
+    }
+  }
+}
+
+/** Whether a tool_use_id is one the API gave a call the model made, not one Claude Code gave a call
+ *  of a Code Mode script */
+function isModelCallId(id: string | undefined): boolean {
+  return !!id && id.startsWith('toolu_') && !id.startsWith('toolu_cc_')
+}
+
+/** The tools a Code Mode script called, as its result lists them (`toolsUsed`) */
+function scriptTools(result: unknown): { tools_used?: string[] } {
+  const used = result && typeof result === 'object' ? (result as { toolsUsed?: unknown }).toolsUsed : undefined
+  return Array.isArray(used) ? { tools_used: used.filter((t): t is string => typeof t === 'string') } : {}
+}
+
 /** The run a Workflow call started, by the task it runs as */
 function rememberWorkflow(result: unknown, toolUseId: string | undefined): void {
   if (!result || typeof result !== 'object') return
@@ -778,7 +864,7 @@ async function flush($: EngineInterface): Promise<void> {
       // is sent, so it includes the request
       if (payload.hook_event_name === 'ModelStep') payload.session_cost_usd = await sessionCost($)
       const body = JSON.stringify({
-        ...payload, session_id: payload.session_id ?? sessionId, cwd, agent_flow_source: 'mod',
+        ...await redacted($, payload), session_id: payload.session_id ?? sessionId, cwd, agent_flow_source: 'mod',
       })
       for (const { port } of found) {
         try {
@@ -799,6 +885,45 @@ async function flush($: EngineInterface): Promise<void> {
     isFlushScheduled = false
     if (queue.length > 0) scheduleFlush($)
   }
+}
+
+/** Shorter than this, a text can't hold a credential worth masking */
+const REDACT_MIN = 8
+/** Fields that name, count or locate, and never hold what someone wrote */
+const UNMASKED_FIELDS = new Set(['hook_event_name', 'session_id', 'tool_use_id', 'agent_id', 'cwd'])
+
+/** The text with the credentials Claude Code finds in it masked (`$.session.redact`, 2.1.332), or
+ *  the text as it was where the engine can't mask it (an older one, or a text over its limit) */
+async function redact($: EngineInterface, text: string): Promise<string> {
+  if (text.length < REDACT_MIN) return text
+  try {
+    return await $.session.redact(text)
+  } catch {
+    return text
+  }
+}
+
+/** A value with the credentials in each of its texts masked, through objects and arrays */
+async function masked($: EngineInterface, value: unknown): Promise<unknown> {
+  if (typeof value === 'string') return redact($, value)
+  if (Array.isArray(value)) return Promise.all(value.map(v => masked($, v)))
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) out[k] = await masked($, v)
+    return out
+  }
+  return value
+}
+
+/** A payload with the credentials in its texts masked, as the engine masks its own logs: tool
+ *  inputs (an MCP call's headers among them), results, answers, task commands. The canvas and
+ *  transcript panel show these, and screenshots travel */
+async function redacted($: EngineInterface, payload: Payload): Promise<Payload> {
+  const out: Payload = { ...payload }
+  for (const [key, value] of Object.entries(payload)) {
+    if (!UNMASKED_FIELDS.has(key)) out[key] = await masked($, value)
+  }
+  return out
 }
 
 async function sessionCost($: EngineInterface): Promise<number | undefined> {

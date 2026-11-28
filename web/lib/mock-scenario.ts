@@ -338,6 +338,16 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
   { time: 47.5, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'mcp__staging__deploy_preview', result: 'Moved to the background as task deploy-41', tokenCost: 60, background: true, taskId: 'deploy-41' } },
   { time: 48.4, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Bash', args: 'git push --force origin payments', inputData: { command: 'git push --force origin payments' } } },
   { time: 48.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Bash', result: '[BLOCKED] Refused without asking', tokenCost: 0, isError: true, blocked: true, unasked: true, errorMessage: 'Refused without asking: permissions.denyInsteadOfPrompting is on' } },
+  // (Code Mode, 2.1.323+) One script counts the TODOs left in the new payment code: its card says
+  // "Code" and how many calls it made, and they fly out of it, three Greps at once among them
+  { time: 50.0, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-1', args: 'const files = glob("src/payments/**/*.ts") (+2 lines)', inputData: { code: 'const files = glob("src/payments/**/*.ts")\nconst todos = await Promise.all(files.map(f => grep("TODO", f)))\n({ files: files.length, todos: todos.flat().length })' } } },
+  { time: 50.3, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Glob', toolUseId: 'repl_d1', script: 'tu-script-1', args: 'src/payments/**/*.ts' } },
+  { time: 50.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Glob', toolUseId: 'repl_d1', script: 'tu-script-1', result: '3 files', tokenCost: 0 } },
+  ...['stripe-adapter', 'paypal-adapter', 'payment-gateway'].flatMap((file, i) => [
+    { time: 50.8 + i * 0.1, type: 'tool_call_start' as const, payload: { agent: 'orchestrator', tool: 'Grep', toolUseId: `repl_d${i + 2}`, script: 'tu-script-1', args: `TODO src/payments/${file}.ts` } },
+    { time: 51.6 + i * 0.2, type: 'tool_call_end' as const, payload: { agent: 'orchestrator', tool: 'Grep', toolUseId: `repl_d${i + 2}`, script: 'tu-script-1', result: `${i} matches`, tokenCost: 0 } },
+  ]),
+  { time: 52.4, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-1', result: '{ files: 3, todos: 3 }', tokenCost: 40, toolsUsed: ['Glob', 'Grep'] } },
   { time: 66.2, type: 'tool_background_end', payload: { agent: 'orchestrator', tool: 'mcp__staging__deploy_preview', taskId: 'deploy-41', status: 'completed', result: 'Preview live at payments.preview.example.com' } },
 
   // The schema needs the new providers: a PreToolUse hook asks before any migration runs, and only
@@ -353,6 +363,9 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
   { time: 60.4, type: 'subagent_dispatch', payload: { parent: 'orchestrator', child: 'docs-agent', task: 'Write the changelog entry' } },
   { time: 60.4, type: 'agent_spawn', payload: { name: 'docs-agent', parent: 'orchestrator', task: 'Write the changelog entry', model: 'claude-haiku-5-5', background: true } },
   { time: 60.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Agent', result: 'Async agent launched successfully', tokenCost: 40 } },
+  // (2.1.329) Its turn's Stop hook lists what it left running: the docs agent, which its own events
+  // follow, and the dev server started earlier as a background shell, which you don't wait on
+  { time: 63.9, type: 'background_tasks', payload: { agent: 'orchestrator', tasks: [{ type: 'subagent', status: 'running' }, { type: 'shell', status: 'running' }] } },
   step(61.2, 'docs-agent', 'tool_use', 2600, 160, 0, 2200, 'low', 'claude-haiku-5-5'),
   { time: 61.6, type: 'tool_call_start', payload: { agent: 'docs-agent', tool: 'Read', args: 'CHANGELOG.md', inputData: { file_path: 'CHANGELOG.md' } } },
   { time: 61.9, type: 'tool_call_end', payload: { agent: 'docs-agent', tool: 'Read', result: 'CHANGELOG.md: 214 lines', tokenCost: 1400 } },
@@ -399,7 +412,7 @@ export interface TourStop {
 /**
  * The demo's tour of the views, in step with the scenario: the canvas while agents fan out, the
  * time horizon as they land, the canvas as the research agent is resumed, the timeline through the
- * tests (its resumed mark), the canvas as the docs agent works in the background past the turn's end,
+ * tests (its resumed mark), the canvas as a Code Mode script fans out its calls, then as the docs agent works in the background past the turn's end,
  * the wormhole log counting down to idle compaction once the main agent is idle again,
  * the canvas for the compaction's wormhole, then the horizon with its mark on the disk and the
  * wormhole log to end. It stops for good at the viewer's first click, scroll or key.
@@ -409,6 +422,7 @@ export const DEMO_TOUR: TourStop[] = stressLevel ? [] : [
   { at: 22, horizon: true },
   { at: 31 },
   { at: 45.5, timeline: true },
+  { at: 50.2 },
   { at: 53 },
   { at: 69.2, wormholeLog: true },
   { at: 70.6 },

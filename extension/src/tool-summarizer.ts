@@ -23,6 +23,16 @@ function tailPath(filePath: string, segments = 2): string {
   return String(filePath).split('/').slice(-segments).join('/')
 }
 
+/** A Code Mode script's first line of code, past blank lines and comments, and how many follow it */
+export function scriptHeadline(code: string): string {
+  const lines = code.split('\n').map(l => l.trim()).filter(l => l !== '')
+  const at = Math.max(0, lines.findIndex(l => !l.startsWith('//')))
+  const first = lines[at] ?? ''
+  const after = lines.length - at - 1
+  const more = after > 0 ? ` (+${after} ${after === 1 ? 'line' : 'lines'})` : ''
+  return (first.slice(0, ARGS_MAX - more.length) + more).slice(0, ARGS_MAX)
+}
+
 /** Summarize tool input into a short human-readable string */
 export function summarizeInput(toolName: string, input?: Record<string, unknown>): string {
   if (!input) { return '' }
@@ -67,6 +77,8 @@ export function summarizeInput(toolName: string, input?: Record<string, unknown>
     }
     case 'Skill':
       return String(input.skill || '').slice(0, SKILL_NAME_MAX)
+    case 'REPL':
+      return scriptHeadline(String(input.code || ''))
     case 'NotebookEdit':
       return tailPath(String(input.notebook_path || '')) + ` cell ${input.cell_number ?? '?'}`
     // ─── Codex tools ────────────────────────────────────────────────────────

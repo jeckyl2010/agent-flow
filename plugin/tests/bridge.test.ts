@@ -587,3 +587,88 @@ test('a call refused with no dialog shown says it was refused without asking', a
   const ends = posts.map(p => p.body).filter(b => b.hook_event_name === 'PostToolUseFailure')
   expect(ends.map(b => [b.tool_use_id, b.blocked, b.unasked])).toEqual([['tu-1', true, true], ['tu-2', undefined, undefined]])
 })
+
+test('a skill’s inline shell command is sent as a call as it loads, and as refused where a hook refused it', async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  on('classic.PreSkillShellCommand', (_$, e) => (e.tool_input.command.startsWith('rm') ? { block: 'Not in a skill' } : {}))
+  const load = (id: string, command: string) => $.classic.PreSkillShellCommand({
+    tool_name: 'Bash', tool_input: { command }, tool_use_id: id, command_name: 'release-notes', invoked_by: 'claude',
+  } as never)
+
+  await load('sk-1', 'git log --oneline -20')
+  await load('sk-2', 'rm -rf dist')
+  await clock.settle()
+
+  const bodies = posts.map(p => p.body)
+  expect(bodies.map(b => [b.hook_event_name, b.tool_use_id])).toEqual([
+    ['PreToolUse', 'sk-1'], ['PostToolUse', 'sk-1'], ['PreToolUse', 'sk-2'], ['PostToolUseFailure', 'sk-2'],
+  ])
+  expect(bodies[0]).toEqual(expect.objectContaining({
+    tool_name: 'Bash', tool_input: { command: 'git log --oneline -20' }, skill: 'release-notes',
+  }))
+  expect(bodies[3]).toEqual(expect.objectContaining({ blocked: true, error: 'Not in a skill' }))
+})
+
+test('what the main conversation left running at its turn’s end is sent from its Stop hook', async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  on('classic.Stop', () => ({}))
+  const tasks = [
+    { id: 'b1', type: 'shell', status: 'running', description: 'dev server', command: 'pnpm dev' },
+    { id: 'm1', type: 'monitor', status: 'running', description: 'watch the build log' },
+  ]
+
+  await $.classic.Stop({ session_id: 'session-1', background_tasks: tasks } as never)
+  await $.classic.Stop({ session_id: 'session-1' } as never)
+  await clock.settle()
+
+  expect(posts.map(p => p.body).filter(b => b.hook_event_name === 'BackgroundTasks')).toEqual([
+    expect.objectContaining({ background_tasks: tasks }),
+  ])
+})
+
+test('credentials in what is sent are masked as Claude Code masks its own logs', async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  on('session.redact', (_$, e) => ({ value: e.text.replaceAll('sk-ant-secret', '[REDACTED]') }))
+  on('tool.call', () => ({ result: {} as never, text: 'token: sk-ant-secret' } as never))
+
+  await $.tool.call({ tool: 'Bash', command: 'curl -H "x-api-key: sk-ant-secret" api', tool_use_id: 'tu-1' } as never)
+  await clock.settle()
+
+  await $.tool.call({ tool: 'mcp__crm__fetch', headers: { Authorization: 'Bearer sk-ant-secret' }, tool_use_id: 'tu-2' } as never)
+  await clock.settle()
+
+  const [start, end, mcp] = posts.map(p => p.body)
+  expect(start!.tool_input).toEqual({ command: 'curl -H "x-api-key: [REDACTED]" api' })
+  expect(end!.tool_response).toEqual('token: [REDACTED]')
+  expect(mcp!.tool_input).toEqual({ headers: { Authorization: 'Bearer [REDACTED]' } })
+})
+
+test('a Code Mode script is sent as its REPL call, the calls it made with it, and the tools it used', async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  on('tool.call', async (inner, e) => {
+    if ((e.tool as string) !== 'REPL') return { result: { stdout: '2 a.txt' } as never, text: '2 a.txt' } as never
+    // The engine runs the script, whose calls come back through the hooks while it runs
+    await $.tool.call({ tool: 'Bash', command: 'wc -l a.txt', tool_use_id: 'repl_1' } as never)
+    // The model's own call beside the script, which the API gave its id
+    await $.tool.call({ tool: 'Read', file_path: 'b.txt', tool_use_id: 'toolu_01direct' } as never)
+    return { result: { result: '2', toolsUsed: ['Bash'] } as never, text: '2' } as never
+  })
+
+  await $.tool.call({ tool: 'REPL', code: 'const n = $`wc -l a.txt`.text()\nn', tool_use_id: 'tu-script' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'ls', tool_use_id: 'tu-after' } as never)
+  await clock.settle()
+
+  const bodies = posts.map(p => p.body)
+  expect(bodies.map(b => [b.hook_event_name, b.tool_use_id, b.script_tool_use_id])).toEqual([
+    ['PreToolUse', 'tu-script', undefined],
+    ['PreToolUse', 'repl_1', 'tu-script'],
+    ['PostToolUse', 'repl_1', 'tu-script'],
+    ['PreToolUse', 'toolu_01direct', undefined],
+    ['PostToolUse', 'toolu_01direct', undefined],
+    ['PostToolUse', 'tu-script', undefined],
+    ['PreToolUse', 'tu-after', undefined],
+    ['PostToolUse', 'tu-after', undefined],
+  ])
+  expect(bodies[0]!.tool_input).toEqual({ code: 'const n = $`wc -l a.txt`.text()\nn' })
+  expect(bodies[5]!.tools_used).toEqual(['Bash'])
+})

@@ -4,6 +4,16 @@ import { TOOL_DEDUP_WINDOW_S } from '@/lib/canvas-constants'
 import { pushTimelineBlock, type ProcessEventContext, type MutableEventState } from './process-event'
 import { appendConversation, asString, asBoolean, LABEL_LEN_PARTICLE, LABEL_LEN_TIMELINE } from './types'
 
+const optString = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
+
+/** The agent's tool call with this tool_use_id, as [id, node] */
+function findByToolUseId(state: MutableEventState, agent: string, toolUseId: string): [string, ToolCallNode] | undefined {
+  for (const entry of state.toolCalls) {
+    if (entry[1].agentId === agent && entry[1].toolUseId === toolUseId) return entry
+  }
+  return undefined
+}
+
 /** Extract file path from tool input data or fall back to first token of args */
 function extractFilePath(inputData?: Record<string, unknown>, args?: string): string {
   return asString(inputData?.file_path) || args?.split(' ')[0] || ''
@@ -22,12 +32,16 @@ export function handleToolCallStart(
   const inputData = (payload.inputData && typeof payload.inputData === 'object' && !Array.isArray(payload.inputData))
     ? payload.inputData as Record<string, unknown> : undefined
   const agent = state.agents.get(agentName)
+  // A Code Mode script's REPL call, and the calls it made, carry their tool_use_id (the bridge mod)
+  const toolUseId = optString(payload.toolUseId)
+  const scriptId = optString(payload.script)
 
   if (agent) {
     // Dedup: skip if there's already a running tool call for the same agent+tool
-    // created within the last 3 seconds (race between Hook Server and Session Watcher)
+    // created within the last 3 seconds (race between Hook Server and Session Watcher). Not for a
+    // call with its own id: only the mod sends those, and a script runs one tool many times at once
     let isDuplicate = false
-    for (const tc of state.toolCalls.values()) {
+    for (const tc of toolUseId ? [] : state.toolCalls.values()) {
       if (tc.agentId === agentName && tc.toolName === toolName && tc.state === 'running' && !tc.background && (currentTime - tc.startTime) < TOOL_DEDUP_WINDOW_S) {
         isDuplicate = true
         break
@@ -43,22 +57,27 @@ export function handleToolCallStart(
       toolCalls: agent.toolCalls + 1
     })
 
-    const toolId = `tool-${agentName}-${toolName}-${currentTime}`
+    const toolId = toolUseId ? `tool-${agentName}-${toolUseId}` : `tool-${agentName}-${toolName}-${currentTime}`
 
-    const pos = ctx.findToolSlot(agent, state.agents, state.toolCalls, currentTime)
+    // A script's call flies out of the script's card, around it rather than its agent
+    const script = scriptId ? findByToolUseId(state, agentName, scriptId) : undefined
+    const pos = ctx.findToolSlot(script ? { ...agent, x: script[1].x, y: script[1].y } : agent, state.agents, state.toolCalls, currentTime)
+    if (script) state.toolCalls.set(script[0], { ...script[1], scriptCalls: (script[1].scriptCalls ?? 0) + 1 })
 
     state.toolCalls.set(toolId, {
       id: toolId, agentId: agentName, toolName,
       state: 'running',
       args,
       inputData,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(scriptId ? { script: scriptId } : {}),
       x: pos.x,
       y: pos.y,
       startTime: currentTime,
       opacity: 0,
     })
 
-    state.edges.push({ id: `edge-${toolId}`, from: agentName, to: toolId, type: 'tool', opacity: 0 })
+    state.edges.push({ id: `edge-${toolId}`, from: script ? script[0] : agentName, to: toolId, type: 'tool', opacity: 0 })
 
     state.particles.push({
       id: `p-tc-${currentTime}-${toolId}`,
@@ -116,13 +135,20 @@ export function handleToolCallEnd(
   // An MCP call that returned before its result: it goes on in the background, the agent with it
   const background = !isError && payload.background === true
   const taskId = typeof payload.taskId === 'string' ? payload.taskId : undefined
+  const toolUseId = optString(payload.toolUseId)
+  const toolsUsed = Array.isArray(payload.toolsUsed) ? payload.toolsUsed.filter((t): t is string => typeof t === 'string') : undefined
+  // A call a Code Mode script made, ending while the script runs on: its agent is still in the
+  // script, not thinking, and one failed call doesn't fail the script
+  const scriptId = optString(payload.script)
+  const runningScript = scriptId ? findByToolUseId(state, agentName, scriptId) : undefined
+  const isInScript = runningScript?.[1].state === 'running'
   const agent = state.agents.get(agentName)
 
   if (agent) {
     state.agents.set(agentName, {
       ...agent,
-      state: isError ? 'error' : 'thinking',
-      currentTool: undefined,
+      state: isInScript ? 'tool_calling' : isError ? 'error' : 'thinking',
+      currentTool: isInScript ? runningScript![1].toolName : undefined,
       pendingPermission: undefined, // allowed, or denied: either way no longer waiting
       // A measured count already includes the result; the next measurement moves it
       tokensUsed: agent.isTokensMeasured ? agent.tokensUsed : agent.tokensUsed + (tokenCost ?? 0),
@@ -130,8 +156,11 @@ export function handleToolCallEnd(
     })
 
     const toolState: 'error' | 'complete' = isError ? 'error' : 'complete'
-    for (const [id, tc] of state.toolCalls) {
-      if (tc.agentId === agentName && tc.toolName === toolName && tc.state === 'running' && !tc.background) {
+    // A call with its own id ends by it; any other, as the oldest running call of its tool
+    const byId = toolUseId ? findByToolUseId(state, agentName, toolUseId) : undefined
+    const candidates = byId ? [byId] : toolUseId ? [] : state.toolCalls
+    for (const [id, tc] of candidates) {
+      if (tc.agentId === agentName && tc.toolName === toolName && tc.state === 'running' && !tc.background && (byId || !tc.toolUseId)) {
         if (background) {
           state.toolCalls.set(id, { ...tc, background: true, ...(taskId ? { taskId } : {}), result, tokenCost })
           break
@@ -142,6 +171,7 @@ export function handleToolCallEnd(
           ...(readOnly ? { readOnly } : {}),
           ...(blocked ? { blocked } : {}),
           ...(unasked ? { unasked } : {}),
+          ...(toolsUsed ? { toolsUsed } : {}),
         })
 
         const edgeId = `edge-${id}`
@@ -160,8 +190,8 @@ export function handleToolCallEnd(
       }
     }
 
-    // Timeline block end
-    const entry = state.timelineEntries.get(agentName)
+    // Timeline block end: a script's call leaves the script's block running
+    const entry = isInScript ? undefined : state.timelineEntries.get(agentName)
     if (entry) {
       if (isError) {
         const lastBlock = entry.blocks.at(-1)

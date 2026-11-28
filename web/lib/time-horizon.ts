@@ -6,8 +6,8 @@
  * `end_turn`, or Claude Code's Stop hook); outside a turn, the session is waiting for you. Within
  * one, every moment is the most specific thing happening: a permission dialog, then a subagent
  * running, then a tool, and otherwise the model thinking and writing. Between turns, work left
- * running in the background is what you wait on: a background subagent, then an MCP call that went
- * on in the background (2.1.319).
+ * running in the background is what you wait on: a background subagent, or a workflow the Stop hook
+ * lists as left running, then an MCP call that went on in the background (2.1.319).
  */
 import { HIDDEN_TOOLS, type SimulationEvent } from './agent-types'
 import { findModel } from './eco-impact'
@@ -127,6 +127,13 @@ export interface Emission {
 }
 
 const SUBAGENT_TOOLS = new Set(['Agent', 'Task'])
+/** The one background task the Stop hook lists that counts here from that list: a workflow, which
+ *  works as subagents do and reports its end. A background subagent and an MCP task have events of
+ *  their own that say when they end. A shell or a monitor (2.1.329) is left out: it is as often a
+ *  dev server or a watch that runs all session, which you don't wait on */
+const WORKFLOW_TASK = 'workflow'
+/** A task the list names that has stopped working */
+const ENDED_TASKS = new Set(['completed', 'failed', 'killed', 'stopped', 'cancelled'])
 /** A second start of a running tool this soon after the first is the same call, reported twice */
 const DUPLICATE_START_S = 3
 const CACHE_5M = 300
@@ -172,13 +179,19 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
    *  task notification ends them: a count each, as a key may repeat */
   const backgroundCalls = new Map<string, number>()
   const backgroundKey = (p: Record<string, unknown>) => str(p.taskId) || `tool:${str(p.tool)}`
+  /** What the main conversation's latest turn left running, as its Stop hook listed it: until the
+   *  next turn starts, a workflow's status ends it or the session ends: the workflows still running */
+  let workflowsLeft = 0
 
   let resume: ResumeMark | undefined
+  /** A running call's key: its tool_use_id where it has one (a Code Mode script's calls, a skill's
+   *  shell command), so it ends itself and not another call of its tool; else its tool */
+  const runningKey = (p: Record<string, unknown>) => (str(p.toolUseId) ? `id:${str(p.toolUseId)}` : str(p.tool))
 
   const kindNow = (): TimeKind => {
     // Between turns, a background subagent still out is the one working: you wait on it
     if (!inTurn) {
-      if ([...out.values()].some(r => r.background)) return 'subagents'
+      if ([...out.values()].some(r => r.background) || workflowsLeft > 0) return 'subagents'
       // An MCP call in the background is a tool still at work
       return backgroundCalls.size > 0 ? 'tools' : 'waiting'
     }
@@ -202,6 +215,8 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
   const beginTurn = (time: number, prompt?: string) => {
     if (inTurn) return
     inTurn = true
+    // Only the latest turn's own list counts: one that ends without a Stop hook lists nothing
+    workflowsLeft = 0
     turns++
     turnLog.push({ start: time, prompt, work: 0, requests: 0, tools: 0, outputTokens: 0 })
   }
@@ -263,6 +278,10 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
         }
         break
       }
+      case 'workflow_status':
+        // A run that ended, was stopped or paused is no longer working
+        workflowsLeft = Math.max(0, workflowsLeft - 1)
+        break
       case 'agent_complete': {
         const done = out.get(str(p.name))
         if (done) { done.end ??= e.time; out.delete(done.name) }
@@ -271,6 +290,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
           for (const run of out.values()) run.end ??= e.time
           out.clear()
           backgroundCalls.clear()
+          workflowsLeft = 0
         }
         break
       }
@@ -296,17 +316,20 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
         if (HIDDEN_TOOLS.has(tool)) break
         beginTurn(e.time)
         waitingPermission = false
-        const starts = running.get(tool) ?? []
-        if (starts.some(s => e.time - s < DUPLICATE_START_S)) break
-        running.set(tool, [...starts, e.time])
+        const key = runningKey(p)
+        const starts = running.get(key) ?? []
+        // A call with its own id is never a repeat: only the bridge mod sends ids
+        if (!str(p.toolUseId) && starts.some(s => e.time - s < DUPLICATE_START_S)) break
+        running.set(key, [...starts, e.time])
         turnLog.at(-1)!.tools++
         break
       }
       case 'tool_call_end': {
-        const starts = running.get(str(p.tool))
+        const key = runningKey(p)
+        const starts = running.get(key)
         if (starts) {
           starts.shift()
-          if (starts.length === 0) running.delete(str(p.tool))
+          if (starts.length === 0) running.delete(key)
         }
         waitingPermission = false
         // Returned before its result: it runs on in the background
@@ -314,6 +337,12 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
           const key = backgroundKey(p)
           backgroundCalls.set(key, (backgroundCalls.get(key) ?? 0) + 1)
         }
+        break
+      }
+      case 'background_tasks': {
+        // Each turn's end lists all of it anew: an empty list says it all ended
+        const tasks = Array.isArray(p.tasks) ? (p.tasks as Record<string, unknown>[]) : []
+        workflowsLeft = tasks.filter(task => str(task.type) === WORKFLOW_TASK && !ENDED_TASKS.has(str(task.status))).length
         break
       }
       case 'tool_background_end': {

@@ -20,6 +20,18 @@ export function resolveEdgeTarget(
   return null
 }
 
+/** Resolve an edge's source to {x, y}: its agent, or the tool call it comes from (a Code Mode
+ *  script's card, which its calls fly out of) */
+export function resolveEdgeSource(
+  edge: Edge, agents: Map<string, Agent>, toolCalls: Map<string, ToolCallNode>,
+  minOpacity = 0,
+): { x: number; y: number } | null {
+  const agent = agents.get(edge.from)
+  if (agent) return agent.opacity >= minOpacity ? agent : null
+  const tool = toolCalls.get(edge.from)
+  return tool && tool.opacity >= minOpacity ? tool : null
+}
+
 /** Compute bezier control points for an edge between two positions */
 export function computeControlPoints(fromX: number, fromY: number, toX: number, toY: number) {
   const dx = toX - fromX, dy = toY - fromY
@@ -107,8 +119,8 @@ export function drawEdges(
   time: number,
 ) {
   for (const edge of edges) {
-    const fromAgent = agents.get(edge.from)
-    if (!fromAgent || fromAgent.opacity < MIN_VISIBLE_OPACITY) continue
+    const fromAgent = resolveEdgeSource(edge, agents, toolCalls, MIN_VISIBLE_OPACITY)
+    if (!fromAgent) continue
 
     const target = resolveEdgeTarget(edge, agents, toolCalls, MIN_VISIBLE_OPACITY)
     if (!target) continue

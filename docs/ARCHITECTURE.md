@@ -1,7 +1,7 @@
 # Architecture
 
 How a Claude Code (or Codex) session becomes the canvas: where the events come from, which source
-is believed for what, and how a new Claude Code release finds its way in.
+is believed for what, and how each part is worked out.
 
 ## The flow
 
@@ -60,79 +60,144 @@ A session can be seen by all three Claude Code sources at once. Each fact has on
 | Streaming answers and thinking | the mod | the transcript, entry by entry |
 | What the context holds (system prompt, messages, results) | the transcript | the transcript |
 
-`mod-sessions.ts` records which sessions the mod reports. For those, `transcript-parser.ts`,
-`subagent-watcher.ts` and `permission-detection.ts` stop inferring, and the transcript only fills
-in the context's breakdown. A session without the mod (an older Claude Code, or the mod not
-loaded) keeps working on hooks and transcripts alone.
+`mod-sessions.ts` records which sessions the mod reports. For those, the host drops the command
+hooks' payloads, `transcript-parser.ts`, `subagent-watcher.ts` and `permission-detection.ts` stop
+inferring, and the transcript only fills in the context's breakdown. A session without the mod
+keeps working on hooks and transcripts alone.
 
-## Where it guesses
+## How each part is worked out
 
-Some things neither source states. These are the places to look first when Claude Code changes:
+Some of these neither source states outright. They are the places to look first when Claude Code
+changes.
+
+### Permissions and refusals
 
 - **Permission requests** without the mod: a timer on pending tool calls
   (`permission-detection.ts`).
-- **Idle compaction** (2.1.299+): Claude Code records it as `auto`. An `auto` compaction 50 to 60
-  minutes after the main loop last finished is taken as idle, in the mod (`register.ts`) and in
-  the transcript parser. The Wormhole log's countdown assumes 54 minutes and 200K tokens, or the
-  `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` the mod read. It runs in the terminal, and from 2.1.314
-  in VS Code and the desktop app's Code tab; on Bedrock, Vertex, Foundry or a gateway only with
-  the one-hour prompt cache on (`promptCacheTtl`, `ENABLE_PROMPT_CACHING_1H`); and not where
-  settings.json sets `"idleCompaction": false`. The mod reads the session's surface,
-  `CLAUDE_CODE_ENTRYPOINT`, the version, the platform and the settings from the engine; without
-  the mod, the transcript's `entrypoint` and `version` and the user's and project's settings files
+- **A refusal without asking** (mod only): a call whose check asked, that no dialog showed for and
+  that was refused, is sent `unasked` (`permissions.denyInsteadOfPrompting`, or a session nobody
+  can be asked in).
+
+### Compaction
+
+- **Idle compaction**: Claude Code records it as `auto`. An `auto` compaction 50 to 60 minutes
+  after the main loop last finished is taken as idle, in the mod (`register.ts`) and in the
+  transcript parser. The Wormhole log's countdown assumes 54 minutes and 200K tokens, or the
+  `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` the mod read (`compaction.ts`). It runs in the terminal,
+  and in VS Code and the desktop app's Code tab from Claude Code 2.1.314; on Bedrock, Vertex,
+  Foundry or a gateway only with the one-hour prompt cache on (`promptCacheTtl`,
+  `ENABLE_PROMPT_CACHING_1H`); and not where settings.json sets `"idleCompaction": false` or
+  `DISABLE_COMPACT` turns all compaction off. The mod reads the session's surface,
+  `CLAUDE_CODE_ENTRYPOINT`, the version, the platform and the settings from the engine. Without
+  the mod: the transcript's `entrypoint` and `version` and the user's and project's settings files
   (`idle-compaction.ts`), not managed settings, and not the platform.
-- **A subagent's compaction point**: its agent file's `autoCompactWindow`, which the mod reads
-  from the file. From 2.1.312 it lowers `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and never raises it;
-  before, the variable stood over it.
-- **Background subagents** without the mod: an Agent call answered `Async agent launched` sent
-  its agent to the background, and the `<task-notification>` naming that call ends it
+- **A subagent's compaction point**: its agent file's `autoCompactWindow`, which the mod reads from
+  the file. It can lower `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and never raise it; on Claude Code
+  before 2.1.312 the variable stands over it.
+- **A subagent's compaction** without the mod: from its own transcript, after the fact. The
+  `SessionStart` a compacting subagent fires carries its `agent_id`, and the host ignores it rather
+  than take it for the session starting.
+
+### Background work
+
+- **Background subagents** without the mod: an Agent call answered `Async agent launched` sent its
+  agent to the background, and the `<task-notification>` naming that call ends it
   (`transcript-parser.ts`).
-- **A backgrounded MCP call and a workflow's stop or pause**: neither the mod API nor the hooks
-  report them. An MCP call whose result says it was moved to or is running in "the background as
-  task <id>" is kept running on the canvas; a `<task-notification>` naming its call or task ends
-  it. The mod and the transcript parser read the same text (MCP_BACKGROUND in
-  `plugin/hooks/register.ts` and `transcript-parser.ts`). With the mod only, as only it shows a
-  workflow's agents: a Workflow call's result gives its run and task, and a notification for that
-  task sets the run's status, `paused` where it says how to resume the run, else its `<status>`.
-  All of it is read from the text Claude Code 2.1.322 writes. Between turns, the time horizon
-  counts a main-agent MCP call in the background as tools at work, not waiting for you, until its
-  notification or the session's end (`time-horizon.ts`).
-- **A refusal without asking** (mod only): a call whose check asked, that no dialog showed for
-  and that was refused, is sent `unasked` (`permissions.denyInsteadOfPrompting`, 2.1.319, or a
-  session nobody can be asked in).
-- **The system prompt's size**: estimated from the text of the `api-request-shape` records
-  (2.1.300+), a flat 5,000 tokens before them.
+- **MCP calls in the background**: neither the mod API nor the hooks report them. An MCP call whose
+  result says it was moved to or is running in "the background as task <id>" is kept running on
+  the canvas, and a `<task-notification>` naming its call or task ends it. The mod and the
+  transcript parser read the same text (`MCP_BACKGROUND` in both).
+- **A workflow's stop or pause** (mod only, as only the mod shows a workflow's agents): a Workflow
+  call's result gives its run and task, and a notification for that task sets the run's status:
+  `paused` where it says how to resume the run, else its `<status>`.
+- **What a turn left running**: the Stop hook lists the main conversation's background tasks as
+  its turn ends (`background_tasks`: shells, monitors, MCP tasks, subagents, workflows). The host
+  sends it on as a `background_tasks` event, from the command hook's Stop or the mod's
+  `BackgroundTasks`.
+- **The time horizon between turns** (`time-horizon.ts`) counts as work what you wait on: a
+  background subagent until it returns, a workflow from the Stop list until its status ends it,
+  and an MCP call in the background until its notification. Not a shell or a monitor from the
+  list: it is as often a dev server or a watch that runs all session. Each turn's list replaces
+  the last, and a turn that ends without one leaves none.
+
+### Code Mode
+
+Code Mode (experimental, `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`): the model writes a script and
+runs it with one `REPL` call, and the script calls the tools.
+
+- **The mod**: its `tool.call` hook hears each of a script's calls under the call's own tool name,
+  but only a matcher that names `REPL` hears the script itself, so the mod has a second hook for
+  it. Nothing in the API links a call to its script, so the mod keeps the scripts running in each
+  agent's loop and sends a call made while one runs with `script_tool_use_id`. A call whose id is
+  the API's (`toolu_…`, not Claude Code's `toolu_cc_…` or `repl_…`) is the model's own, made beside
+  the script, and is not the script's. A script's end carries its `toolsUsed`.
+- **The host** passes both on with the call's own `toolUseId`, for the mod's sessions only: without
+  the mod, the transcript watcher reports the same calls with no id, and the two must dedup.
+- **The web app** ends a call that has an id by that id, not as the oldest running call of its
+  tool, since a script runs one tool many times at once. It draws the script as a "Code" card with
+  its call count, and the script's calls out of that card (`code-mode.ts`, `resolveEdgeSource`).
+  Between those calls the agent stays in the script.
+- **Without the mod** a script is one `REPL` call: what the transcript records of the calls inside
+  it hasn't been read yet.
+
+### Skill shell commands
+
+`PreSkillShellCommand` fires as a skill or command loads, before its inline `!` commands run (mod
+only). No tool call runs them and nothing says when they end, so the mod sends each as a shell
+call that has ended by then, or as refused where a hook refused it. It carries its own id, so it
+never ends one of the model's shell calls.
+
+### Cost, context and names
+
 - **Fast mode's price**: a request whose usage says `speed: "fast"` is priced at twice its model's
   card (`model-pricing.ts`), its usage kept apart in the totals as a long prompt's is. The
   transcript records the speed; the mod API's `TurnUsage` doesn't declare it, so a mod-fed
   subagent is priced fast only where the engine passes the API's field on. The session's total
   comes from Claude Code's own cost, which counts it either way.
 - **The context window** without the mod: from the model's family (`context-window.ts`). An ID
-  Claude Code doesn't recognize, such as a gateway's `claude-sonnet-latest`, gets 1M as Claude
-  Code assumes since 2.1.326 (200K before), and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` sets it for one
-  that starts with `claude-`; `CLAUDE_CODE_DISABLE_1M_CONTEXT` caps every window at 200K. Both
-  are read from the environment or the user's settings by the VS Code extension only. With the
-  mod, `SessionMeasure` gives the real window.
-- **A subagent's compaction** without the mod: from its own transcript, after the fact. Since
-  2.1.326 a subagent that compacts also fires `SessionStart` with its `agent_id`, which the host
-  ignores rather than take for the session starting.
+  Claude Code doesn't recognize, such as a gateway's `claude-sonnet-latest`, gets 1M, and
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS` sets it for one that starts with `claude-`;
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT` caps every window at 200K. The VS Code extension alone reads
+  both, from the environment or the user's settings. With the mod, `SessionMeasure` gives the real
+  window.
+- **The system prompt's size**: from the `api-request-shape` records in the transcript, or a flat
+  5,000 tokens where a transcript has none.
 - **Token counts of messages and tool results**: estimated from their text (`token-estimator.ts`).
 - **Subagent names** without the mod: from the Agent call's description, or the transcript's
   `.meta.json` sidecar.
+- **The footprint**: EcoLogits' estimates (`web/lib/data/ecologits.json`, refreshed by
+  `scripts/update-ecologits-data.ts`) at the grid of the region the requests ran in.
 
-## A new Claude Code release
+### Credentials
 
-The fork follows Claude Code release by release. Each round goes the same way, on a
-`contrib/bridge-2-1-<version>` branch:
+The mod masks every text it sends, through nested objects and arrays (an MCP call's headers among
+them), with `$.session.redact`, as Claude Code masks its own logs. An engine without it, or a text
+over its limit, sends the text as it was. The transcript path doesn't mask.
+
+## Claude Code versions
+
+- **The mod needs Claude Code 2.1.300 or later.** A fact a later release adds is sent only when
+  present, so the mod keeps working on any version from there.
+- **An event an older engine doesn't know refuses the whole module** if the mod names it. The mod
+  hears the classic hook events through one `classic.*` hook instead, and reads each by name inside
+  it.
+- **`pnpm run setup` adds only hook events every supported version knows**: a settings file that
+  names an unknown one, such as `PreSkillShellCommand`, opens a dialog at Claude Code's start.
+- **Where the code checks a version**, it names it in a constant (`APP_IDLE_COMPACTION_SINCE`,
+  `AGENT_WINDOW_LOWERS_SINCE`). What changed when is in the git history, not here.
+
+## Following a new Claude Code release
+
+Each round goes the same way, on a `contrib/bridge-2-1-<version>` branch:
 
 1. **Read what changed.** The release notes, and the mod API's types, which the
    `plugin-authoring` skill writes for the installed version (`claude-code.d.ts`). Grep them for
    the events the mod hooks.
 2. **The mod** (`plugin/hooks/register.ts`): send the new facts as fields on the hook-shaped
-   payload, and only when present. The mod needs 2.1.300 or later: drop what only an older engine
-   needed rather than keep a fallback for it. Type-check it against the new types, as the mod API
-   is early access and changes between releases (2.1.308 dropped the verdict's `decider`). Test it in
-   `plugin/tests/bridge.test.ts` (`claude plugin test plugin`).
+   payload, and only when present. Drop what only an engine older than the mod's minimum needed
+   rather than keep a fallback for it. Type-check it against the new types, as the mod API is
+   early access and changes between releases. Test it in `plugin/tests/bridge.test.ts`
+   (`claude plugin test plugin`).
 3. **The host**: add the fields to `HookPayload` in `hook-server.ts` and pass them into the event's
    payload. If the transcript records the same thing, read it in `transcript-parser.ts` too, for
    sessions without the mod. Test in `extension/test/`.
@@ -140,6 +205,8 @@ The fork follows Claude Code release by release. Each round goes the same way, o
    and keep the logic that's worth testing in `web/lib/`, tested from `scripts/*.test.ts`.
 5. **Show it**: add a scene to `mock-scenario.ts`, and a stop to its `DEMO_TOUR` if a view should
    point at it. Update the README's list if it's a feature a user would look for.
+6. **Update this file** so it describes what the code does now. The release that changed it goes
+   in the commit message.
 
 Check with `pnpm test`, `cd extension && npm test`, `claude plugin test plugin`, both type-checks
 and `pnpm run build:all`, as CI does.
