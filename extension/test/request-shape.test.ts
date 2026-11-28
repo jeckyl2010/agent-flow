@@ -75,5 +75,7 @@ describe('a Code Mode script’s headline', () => {
     assert.equal(scriptHeadline('// count files\n// then sum\nconst n = 1'), 'const n = 1')
     assert.equal(scriptHeadline('const files = glob("*.ts")\n\nfiles.length\n'), 'const files = glob("*.ts") (+1 line)')
     assert.equal(scriptHeadline('a()\nb()\nc()'), 'a() (+2 lines)')
+    assert.equal(scriptHeadline('/**\n * count TODOs\n */\nconst files = glob("*")'), 'const files = glob("*")')
+    assert.equal(scriptHeadline('// only a note\n// and another'), '// only a note')
   })
 })

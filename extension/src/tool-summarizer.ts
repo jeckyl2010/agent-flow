@@ -23,12 +23,17 @@ function tailPath(filePath: string, segments = 2): string {
   return String(filePath).split('/').slice(-segments).join('/')
 }
 
-/** A Code Mode script's first line of code, past blank lines and comments, and how many follow it */
+/** A line that is only a comment, or a shebang */
+const isCommentLine = (line: string) => /^(\/\/|\/\*|\*|#!)/.test(line)
+
+/** A Code Mode script's first line of code, past blank lines and comments, and how many follow it;
+ *  a script of comments alone shows its first */
 export function scriptHeadline(code: string): string {
   const lines = code.split('\n').map(l => l.trim()).filter(l => l !== '')
-  const at = Math.max(0, lines.findIndex(l => !l.startsWith('//')))
+  const codeAt = lines.findIndex(l => !isCommentLine(l))
+  const at = Math.max(0, codeAt)
   const first = lines[at] ?? ''
-  const after = lines.length - at - 1
+  const after = codeAt === -1 ? 0 : lines.length - at - 1
   const more = after > 0 ? ` (+${after} ${after === 1 ? 'line' : 'lines'})` : ''
   return (first.slice(0, ARGS_MAX - more.length) + more).slice(0, ARGS_MAX)
 }

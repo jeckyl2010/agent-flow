@@ -74,9 +74,9 @@ interface HookPayload {
   skill?: string
   /** PostToolUse of a REPL call (mod only): the tools its script called */
   tools_used?: string[]
-  /** Stop (a command hook's) and BackgroundTasks (mod): what the main conversation left running
-   *  as its turn ended, shells, monitors (`monitor` since 2.1.329), MCP tasks, subagents, workflows */
-  background_tasks?: Array<{ id?: string; type?: string; status?: string }>
+  /** BackgroundTasks (mod only): what the main conversation left running as its turn ended,
+   *  shells, monitors, MCP tasks, subagents and workflows, a workflow's with its run */
+  background_tasks?: Array<{ id?: string; type?: string; status?: string; run_id?: string }>
   // BackgroundToolEnd and WorkflowStatus (mod only): how the background task ended, from its
   // notification; WorkflowStatus's run (stopped or paused, 2.1.321) is `workflow_run_id`
   summary?: string
@@ -695,16 +695,19 @@ export class HookServer implements vscode.Disposable {
       type: 'agent_complete',
       payload: { name: ORCHESTRATOR_NAME },
     }, payload.session_id)
-    this.handleBackgroundTasks(payload)
   }
 
-  /** What the main conversation left running as its turn ended, as Claude Code listed it: the
-   *  time horizon counts the time until its next turn as theirs */
+  /** What the main conversation left running as its turn ended, as Claude Code listed it (mod
+   *  only: the time horizon takes a workflow from it until the workflow's status, which only the
+   *  mod sends, ends it; a workflow's task comes with its run) */
   private handleBackgroundTasks(payload: HookPayload): void {
     if (!Array.isArray(payload.background_tasks)) return
     const tasks = payload.background_tasks
       .filter(t => t && typeof t.type === 'string')
-      .map(t => ({ type: t.type, ...(t.status ? { status: t.status } : {}), ...(t.id ? { id: t.id } : {}) }))
+      .map(t => ({
+        type: t.type, ...(t.status ? { status: t.status } : {}), ...(t.id ? { id: t.id } : {}),
+        ...(t.run_id ? { runId: t.run_id } : {}),
+      }))
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
       type: 'background_tasks',

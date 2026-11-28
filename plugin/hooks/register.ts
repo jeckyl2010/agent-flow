@@ -254,14 +254,17 @@ export const register: Register = (on, options) => {
   // matcher that spells the name hears the REPL call itself. Its calls are sent with the script's
   // tool_use_id, so the canvas hangs them under it
   on('tool.call', { tool: CODE_MODE_TOOL }, async ($, e, next) => {
-    if (next.origin.plugin !== 'engine' || !e.tool_use_id) return next(e)
+    if (next.origin.plugin !== 'engine') return next(e)
+    // Without an id its calls can't name it: it is sent, and nothing is hung under it
+    const id = e.tool_use_id
+    if (!id) return reportToolCall($, e, next)
     const key = e.agentId ?? ''
     const running = scripts.get(key) ?? []
-    scripts.set(key, [...running, e.tool_use_id])
+    scripts.set(key, [...running, id])
     try {
       return await reportToolCall($, e, next)
     } finally {
-      const left = (scripts.get(key) ?? []).filter(id => id !== e.tool_use_id)
+      const left = (scripts.get(key) ?? []).filter(other => other !== id)
       if (left.length > 0) scripts.set(key, left)
       else scripts.delete(key)
     }
@@ -317,7 +320,13 @@ export const register: Register = (on, options) => {
     } else if (next.is('classic.Stop', e)) {
       // What the main conversation left running as its turn ended: shells, monitors, MCP tasks,
       // subagents and workflows (a monitor is `monitor`, not `shell`, since 2.1.329)
-      if (e.background_tasks) send($, { hook_event_name: 'BackgroundTasks', background_tasks: e.background_tasks })
+      // A workflow's task is sent with its run, which the run's status names when it ends
+      if (e.background_tasks) {
+        send($, { hook_event_name: 'BackgroundTasks', background_tasks: e.background_tasks.map(task => {
+          const run = task.type === 'workflow' ? workflowTasks.get(task.id)?.runId : undefined
+          return run ? { ...task, run_id: run } : task
+        }) })
+      }
     } else if (next.is('classic.PreSkillShellCommand', e)) {
       // A skill's or command's inline shell command, as it loads (2.1.332): no tool call runs it,
       // and nothing says when it ends, so it is sent as a call that has ended by the time it runs,
@@ -610,11 +619,12 @@ async function reportToolCall(
 ): Promise<ToolCallResult> {
   const { tool, tool_use_id, agentId, ...rest } = e
   const { consent: _consent, ...input } = rest as Record<string, unknown> // the person's words, not the tool's
-  // A call a Code Mode script made: the script still running in its agent's loop. Not one the model
-  // made itself beside the script, whose id is the API's own (`toolu_…`); a script's calls get ids
-  // of Claude Code's (`repl_…`, `toolu_cc_…`, as its OpenTelemetry events show them)
+  // A call a Code Mode script made: one with an id Claude Code gives a script's calls (`repl_…`,
+  // `toolu_cc_…`, as its OpenTelemetry events show them), made while a script runs in its agent's
+  // loop. Not where two scripts run there at once: nothing says which one made it
   const isScript = (tool as string) === CODE_MODE_TOOL_NAME
-  const script = isScript || isModelCallId(tool_use_id) ? undefined : scripts.get(agentId ?? '')?.at(-1)
+  const running = isScript || !isScriptCallId(tool_use_id) ? [] : scripts.get(agentId ?? '') ?? []
+  const script = running.length === 1 ? running[0] : undefined
   const call = {
     tool_name: tool, tool_input: input, tool_use_id, ...agentFields(agentId),
     ...(script ? { script_tool_use_id: script } : {}),
@@ -665,10 +675,10 @@ async function reportToolCall(
   }
 }
 
-/** Whether a tool_use_id is one the API gave a call the model made, not one Claude Code gave a call
- *  of a Code Mode script */
-function isModelCallId(id: string | undefined): boolean {
-  return !!id && id.startsWith('toolu_') && !id.startsWith('toolu_cc_')
+/** Whether a tool_use_id is one Claude Code gives a call a Code Mode script made. The model's own
+ *  calls carry the API's ids (`toolu_…`), or a gateway's (`call_…`) */
+function isScriptCallId(id: string | undefined): boolean {
+  return !!id && (id.startsWith('repl_') || id.startsWith('toolu_cc_'))
 }
 
 /** The tools a Code Mode script called, as its result lists them (`toolsUsed`) */
@@ -889,41 +899,51 @@ async function flush($: EngineInterface): Promise<void> {
 
 /** Shorter than this, a text can't hold a credential worth masking */
 const REDACT_MIN = 8
-/** Fields that name, count or locate, and never hold what someone wrote */
-const UNMASKED_FIELDS = new Set(['hook_event_name', 'session_id', 'tool_use_id', 'agent_id', 'cwd'])
+/** The longest text the engine masks; a longer one is cut to it first. Agent Flow shows far less */
+const REDACT_MAX = 100_000
+/** What is sent in place of a text the engine refused to mask: never the text itself */
+const UNMASKABLE = '[not shown: Claude Code could not mask it]'
+/** Fields that name, count or locate, never hold what someone wrote, and link events to each other:
+ *  a masked id would cut the link */
+const UNMASKED_FIELDS = new Set([
+  'hook_event_name', 'session_id', 'cwd', 'tool_name', 'tool_use_id', 'script_tool_use_id',
+  'agent_id', 'agent_type', 'parent_agent_id', 'to_agent_id', 'task_id', 'run_id', 'workflow_run_id',
+  'turn_id', 'stream_id', 'id', 'type', 'status', 'model',
+])
 
-/** The text with the credentials Claude Code finds in it masked (`$.session.redact`, 2.1.332), or
- *  the text as it was where the engine can't mask it (an older one, or a text over its limit) */
+/** The text with the credentials Claude Code finds in it masked (`$.session.redact`). An engine
+ *  without it sends the text as it was; one that refuses a text gets a placeholder in its place */
 async function redact($: EngineInterface, text: string): Promise<string> {
   if (text.length < REDACT_MIN) return text
   try {
-    return await $.session.redact(text)
-  } catch {
-    return text
+    return await $.session.redact(text.length > REDACT_MAX ? text.slice(0, REDACT_MAX) : text)
+  } catch (error) {
+    // A call an engine lacks throws a TypeError where it is made
+    return error instanceof TypeError ? text : UNMASKABLE
   }
 }
 
-/** A value with the credentials in each of its texts masked, through objects and arrays */
+/** A value with the credentials in each of its texts masked, through objects and arrays, the
+ *  texts at once */
 async function masked($: EngineInterface, value: unknown): Promise<unknown> {
   if (typeof value === 'string') return redact($, value)
   if (Array.isArray(value)) return Promise.all(value.map(v => masked($, v)))
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value)) out[k] = await masked($, v)
-    return out
-  }
+  if (value && typeof value === 'object') return maskedFields($, value as Record<string, unknown>)
   return value
+}
+
+/** An object's fields masked, but for those that only name, count or link */
+async function maskedFields($: EngineInterface, fields: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const entries = await Promise.all(Object.entries(fields).map(async ([k, v]) =>
+    [k, UNMASKED_FIELDS.has(k) ? v : await masked($, v)] as const))
+  return Object.fromEntries(entries)
 }
 
 /** A payload with the credentials in its texts masked, as the engine masks its own logs: tool
  *  inputs (an MCP call's headers among them), results, answers, task commands. The canvas and
  *  transcript panel show these, and screenshots travel */
 async function redacted($: EngineInterface, payload: Payload): Promise<Payload> {
-  const out: Payload = { ...payload }
-  for (const [key, value] of Object.entries(payload)) {
-    if (!UNMASKED_FIELDS.has(key)) out[key] = await masked($, value)
-  }
-  return out
+  return { ...await maskedFields($, payload), hook_event_name: payload.hook_event_name }
 }
 
 async function sessionCost($: EngineInterface): Promise<number | undefined> {

@@ -181,7 +181,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
   const backgroundKey = (p: Record<string, unknown>) => str(p.taskId) || `tool:${str(p.tool)}`
   /** What the main conversation's latest turn left running, as its Stop hook listed it: until the
    *  next turn starts, a workflow's status ends it or the session ends: the workflows still running */
-  let workflowsLeft = 0
+  const workflowsLeft = new Set<string>()
 
   let resume: ResumeMark | undefined
   /** A running call's key: its tool_use_id where it has one (a Code Mode script's calls, a skill's
@@ -191,7 +191,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
   const kindNow = (): TimeKind => {
     // Between turns, a background subagent still out is the one working: you wait on it
     if (!inTurn) {
-      if ([...out.values()].some(r => r.background) || workflowsLeft > 0) return 'subagents'
+      if ([...out.values()].some(r => r.background) || workflowsLeft.size > 0) return 'subagents'
       // An MCP call in the background is a tool still at work
       return backgroundCalls.size > 0 ? 'tools' : 'waiting'
     }
@@ -216,7 +216,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
     if (inTurn) return
     inTurn = true
     // Only the latest turn's own list counts: one that ends without a Stop hook lists nothing
-    workflowsLeft = 0
+    workflowsLeft.clear()
     turns++
     turnLog.push({ start: time, prompt, work: 0, requests: 0, tools: 0, outputTokens: 0 })
   }
@@ -280,7 +280,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
       }
       case 'workflow_status':
         // A run that ended, was stopped or paused is no longer working
-        workflowsLeft = Math.max(0, workflowsLeft - 1)
+        workflowsLeft.delete(str(p.runId))
         break
       case 'agent_complete': {
         const done = out.get(str(p.name))
@@ -290,7 +290,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
           for (const run of out.values()) run.end ??= e.time
           out.clear()
           backgroundCalls.clear()
-          workflowsLeft = 0
+          workflowsLeft.clear()
         }
         break
       }
@@ -342,7 +342,13 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
       case 'background_tasks': {
         // Each turn's end lists all of it anew: an empty list says it all ended
         const tasks = Array.isArray(p.tasks) ? (p.tasks as Record<string, unknown>[]) : []
-        workflowsLeft = tasks.filter(task => str(task.type) === WORKFLOW_TASK && !ENDED_TASKS.has(str(task.status))).length
+        workflowsLeft.clear()
+        for (const task of tasks) {
+          // By its run, which its status names; one whose run isn't known runs until the next turn
+          if (str(task.type) === WORKFLOW_TASK && !ENDED_TASKS.has(str(task.status))) {
+            workflowsLeft.add(str(task.runId) || `task:${str(task.id)}`)
+          }
+        }
         break
       }
       case 'tool_background_end': {
