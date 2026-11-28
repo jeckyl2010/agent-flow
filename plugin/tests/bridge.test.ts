@@ -9,8 +9,14 @@ function bodyOf(body: string | { readonly base64: string } | undefined): Record<
 }
 
 /** One Agent Flow watching WORKSPACE (port 4001) and one elsewhere (4002); answers what flush and discovery call */
-function agentFlow(on: On, env: Record<string, string> = {}, files: Record<string, string> = {}) {
+/** Claude Code's masking, as the engine answers `$.session.redact`: here, finding nothing */
+const noCredentials = (text: string) => text
+
+function agentFlow(
+  on: On, env: Record<string, string> = {}, files: Record<string, string> = {}, redact = noCredentials,
+) {
   const clock = mock.clock(on)
+  on('session.redact', (_$, e) => ({ value: redact(e.text) }))
   mock.env(on, { HOME: '/home/me', ...env })
   on('session.id', () => ({ value: 'session-1' }))
   on('session.cwd', () => ({ value: `${WORKSPACE}/src` }))
@@ -627,8 +633,7 @@ test('what the main conversation left running at its turn’s end is sent from i
 })
 
 test('credentials in what is sent are masked as Claude Code masks its own logs', async ($, on) => {
-  const { clock, posts } = agentFlow(on)
-  on('session.redact', (_$, e) => ({ value: e.text.replaceAll('sk-ant-secret', '[REDACTED]') }))
+  const { clock, posts } = agentFlow(on, {}, {}, text => text.replaceAll('sk-ant-secret', '[REDACTED]'))
   on('tool.call', () => ({ result: {} as never, text: 'token: sk-ant-secret' } as never))
 
   await $.tool.call({ tool: 'Bash', command: 'curl -H "x-api-key: sk-ant-secret" api', tool_use_id: 'tu-1' } as never)
@@ -671,4 +676,54 @@ test('a Code Mode script is sent as its REPL call, the calls it made with it, an
   ])
   expect(bodies[0]!.tool_input).toEqual({ code: 'const n = $`wc -l a.txt`.text()\nn' })
   expect(bodies[5]!.tools_used).toEqual(['Bash'])
+})
+
+test('a text Claude Code refuses to mask is never sent as it was', async ($, on) => {
+  const { clock, posts } = agentFlow(on, {}, {}, () => { throw new Error('could not mask') })
+  on('tool.call', () => ({ result: {} as never, text: 'token: sk-ant-secret' } as never))
+
+  await $.tool.call({ tool: 'Bash', command: 'printenv', tool_use_id: 'tu-1' } as never)
+  await clock.settle()
+
+  const end = posts.map(p => p.body).find(b => b.hook_event_name === 'PostToolUse')!
+  expect(end.tool_response).toEqual('[not shown: Claude Code could not mask it]')
+  expect(end.tool_use_id).toEqual('tu-1') // ids link events, and are never masked
+})
+
+test('a workflow left running is sent with its run, which its status names when it ends', async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  on('tool.call', () => ({ result: { runId: 'run-7', taskId: 'task-7' } as never, text: 'started' } as never))
+  on('classic.Stop', () => ({}))
+
+  await $.tool.call({ tool: 'Workflow', script: 'review', tool_use_id: 'tu-wf' } as never)
+  await $.classic.Stop({ session_id: 'session-1', background_tasks: [{ id: 'task-7', type: 'workflow', status: 'running', description: 'review' }] } as never)
+  await clock.settle()
+
+  expect(posts.map(p => p.body).find(b => b.hook_event_name === 'BackgroundTasks')!.background_tasks).toEqual([
+    { id: 'task-7', type: 'workflow', status: 'running', description: 'review', run_id: 'run-7' },
+  ])
+})
+
+test('with two scripts running at once, a call names neither: nothing says which made it', async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  let release!: () => void
+  const both = new Promise<void>(resolve => { release = resolve })
+  let started = 0
+  on('tool.call', async (_inner, e) => {
+    if ((e.tool as string) !== 'REPL') return { result: {} as never, text: '' } as never
+    if (++started === 2) {
+      await $.tool.call({ tool: 'Grep', pattern: 'TODO', tool_use_id: 'repl_9' } as never)
+      release()
+    }
+    await both
+    return { result: { toolsUsed: [] } as never, text: '' } as never
+  })
+
+  await Promise.all([
+    $.tool.call({ tool: 'REPL', code: 'a()', tool_use_id: 'tu-a' } as never),
+    $.tool.call({ tool: 'REPL', code: 'b()', tool_use_id: 'tu-b' } as never),
+  ])
+  await clock.settle()
+
+  expect(posts.map(p => p.body).find(b => b.tool_use_id === 'repl_9')!.script_tool_use_id).toBeUndefined()
 })

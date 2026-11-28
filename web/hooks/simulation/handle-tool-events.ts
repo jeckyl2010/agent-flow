@@ -87,8 +87,8 @@ export function handleToolCallStart(
       label: `${toolName} ${args}`.slice(0, LABEL_LEN_PARTICLE),
     })
 
-    // Timeline block
-    const entry = state.timelineEntries.get(agentName)
+    // Timeline block: a script's call runs inside the script's block, which stays open
+    const entry = scriptId ? undefined : state.timelineEntries.get(agentName)
     if (entry) {
       pushTimelineBlock(entry, currentTime, { type: 'tool_call', label: `${toolName}: ${args}`.slice(0, LABEL_LEN_TIMELINE), color: COLORS.tool }, ctx)
     }

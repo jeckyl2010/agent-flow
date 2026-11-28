@@ -41,6 +41,10 @@ test('a script’s calls fly out of its card, each its own even of one tool at o
   assert.equal(toolCardLabel(card), 'Code · 2 calls: for (const f of files) $`wc -l ${f}` (+3 lines)')
   assert.deepEqual(nodes.filter(t => t.script).map(t => [t.toolUseId, t.state]), [['repl_1', 'running'], ['repl_2', 'complete']])
   // Their edges start at the card
+  // The timeline keeps the script's own block open through its calls
+  const blocks = state.timelineEntries.get('orchestrator')?.blocks ?? []
+  assert.equal(blocks.at(-1)?.label.startsWith('REPL'), true)
+  assert.equal(blocks.at(-1)?.endTime, undefined)
   // Between its calls the agent is still in the script, not thinking
   assert.equal(state.agents.get('orchestrator')!.state, 'tool_calling')
   assert.equal(state.agents.get('orchestrator')!.currentTool, 'REPL')

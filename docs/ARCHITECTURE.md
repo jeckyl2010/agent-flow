@@ -110,12 +110,14 @@ changes.
 - **A workflow's stop or pause** (mod only, as only the mod shows a workflow's agents): a Workflow
   call's result gives its run and task, and a notification for that task sets the run's status:
   `paused` where it says how to resume the run, else its `<status>`.
-- **What a turn left running**: the Stop hook lists the main conversation's background tasks as
-  its turn ends (`background_tasks`: shells, monitors, MCP tasks, subagents, workflows). The host
-  sends it on as a `background_tasks` event, from the command hook's Stop or the mod's
-  `BackgroundTasks`.
+- **What a turn left running** (mod only): the Stop hook lists the main conversation's background
+  tasks as its turn ends (`background_tasks`: shells, monitors, MCP tasks, subagents, workflows).
+  The mod sends it as `BackgroundTasks`, a workflow's task with its run, and the host passes it on
+  as a `background_tasks` event. Only the mod, as only the mod sends a workflow's status, which
+  ends it.
 - **The time horizon between turns** (`time-horizon.ts`) counts as work what you wait on: a
-  background subagent until it returns, a workflow from the Stop list until its status ends it,
+  background subagent until it returns, a workflow from the Stop list until its run's status ends
+  it,
   and an MCP call in the background until its notification. Not a shell or a monitor from the
   list: it is as often a dev server or a watch that runs all session. Each turn's list replaces
   the last, and a turn that ends without one leaves none.
@@ -128,15 +130,16 @@ runs it with one `REPL` call, and the script calls the tools.
 - **The mod**: its `tool.call` hook hears each of a script's calls under the call's own tool name,
   but only a matcher that names `REPL` hears the script itself, so the mod has a second hook for
   it. Nothing in the API links a call to its script, so the mod keeps the scripts running in each
-  agent's loop and sends a call made while one runs with `script_tool_use_id`. A call whose id is
-  the API's (`toolu_…`, not Claude Code's `toolu_cc_…` or `repl_…`) is the model's own, made beside
-  the script, and is not the script's. A script's end carries its `toolsUsed`.
+  agent's loop and sends `script_tool_use_id` with a call whose id is one Claude Code gives a
+  script's calls (`repl_…`, `toolu_cc_…`) while one script runs there. The model's own calls carry
+  the API's or a gateway's ids and are never a script's; with two scripts running at once, nothing
+  says which made a call, and it names neither. A script's end carries its `toolsUsed`.
 - **The host** passes both on with the call's own `toolUseId`, for the mod's sessions only: without
   the mod, the transcript watcher reports the same calls with no id, and the two must dedup.
 - **The web app** ends a call that has an id by that id, not as the oldest running call of its
   tool, since a script runs one tool many times at once. It draws the script as a "Code" card with
   its call count, and the script's calls out of that card (`code-mode.ts`, `resolveEdgeSource`).
-  Between those calls the agent stays in the script.
+  Between those calls the agent stays in the script, and so does its timeline block.
 - **Without the mod** a script is one `REPL` call: what the transcript records of the calls inside
   it hasn't been read yet.
 
@@ -171,8 +174,11 @@ never ends one of the model's shell calls.
 ### Credentials
 
 The mod masks every text it sends, through nested objects and arrays (an MCP call's headers among
-them), with `$.session.redact`, as Claude Code masks its own logs. An engine without it, or a text
-over its limit, sends the text as it was. The transcript path doesn't mask.
+them), with `$.session.redact`, as Claude Code masks its own logs. Fields that only name or link
+events (ids, types, statuses, models) are left as they are, so the links hold. A text over the
+engine's limit is cut to it first; a text the engine refuses to mask is sent as a placeholder,
+never as it was. An engine without `$.session.redact` sends texts as they were. The transcript
+path doesn't mask.
 
 ## Claude Code versions
 

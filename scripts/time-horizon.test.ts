@@ -207,7 +207,8 @@ test('between turns, a workflow the Stop hook listed as left running is what you
     ev(0, 'message', { role: 'user' }),
     step(10, 'end_turn'),                                                         // 0-10 thinking
     // A dev server and a monitor run on: you don't wait on them
-    ev(10, 'background_tasks', { tasks: [{ type: 'shell', status: 'running' }, { type: 'monitor', status: 'running' }, { type: 'workflow', status: 'running' }] }),
+    ev(10, 'background_tasks', { tasks: [{ type: 'shell', status: 'running' }, { type: 'monitor', status: 'running' }, { type: 'workflow', status: 'running', runId: 'run-1' }] }),
+    ev(25, 'workflow_status', { runId: 'run-other', status: 'completed' }), // another run's: no change
     ev(30, 'workflow_status', { runId: 'run-1', status: 'completed' }),          // 10-30 subagents: the workflow
     ev(40, 'message', { role: 'user' }),                                         // 30-40 waiting
     step(50, 'end_turn'),                                                         // 40-50 thinking
