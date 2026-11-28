@@ -327,11 +327,19 @@ export const register: Register = (on, options) => {
         skill: e.command_name, ...agentFields(e.agent_id),
       }
       send($, { hook_event_name: 'PreToolUse', ...call })
-      const verdict = await next(e)
-      send($, verdict.block !== undefined
-        ? { hook_event_name: 'PostToolUseFailure', ...call, error: verdict.block, blocked: true }
-        : { hook_event_name: 'PostToolUse', ...call, tool_response: '' })
-      return verdict
+      try {
+        const verdict = await next(e)
+        send($, verdict.block !== undefined
+          ? { hook_event_name: 'PostToolUseFailure', ...call, error: verdict.block, blocked: true }
+          : { hook_event_name: 'PostToolUse', ...call, tool_response: '' })
+        return verdict
+      } catch (error) {
+        send($, {
+          hook_event_name: 'PostToolUseFailure', ...call,
+          error: error instanceof Error ? error.message : String(error), is_interrupt: next.signal.aborted,
+        })
+        throw error
+      }
     }
     return next(e)
   })
@@ -602,9 +610,11 @@ async function reportToolCall(
 ): Promise<ToolCallResult> {
   const { tool, tool_use_id, agentId, ...rest } = e
   const { consent: _consent, ...input } = rest as Record<string, unknown> // the person's words, not the tool's
-  // A call a Code Mode script made: the script still running in its agent's loop
+  // A call a Code Mode script made: the script still running in its agent's loop. Not one the model
+  // made itself beside the script, whose id is the API's own (`toolu_…`); a script's calls get ids
+  // of Claude Code's (`repl_…`, `toolu_cc_…`, as its OpenTelemetry events show them)
   const isScript = (tool as string) === CODE_MODE_TOOL_NAME
-  const script = isScript ? undefined : scripts.get(agentId ?? '')?.at(-1)
+  const script = isScript || isModelCallId(tool_use_id) ? undefined : scripts.get(agentId ?? '')?.at(-1)
   const call = {
     tool_name: tool, tool_input: input, tool_use_id, ...agentFields(agentId),
     ...(script ? { script_tool_use_id: script } : {}),
@@ -653,6 +663,12 @@ async function reportToolCall(
       shownAsks.delete(tool_use_id)
     }
   }
+}
+
+/** Whether a tool_use_id is one the API gave a call the model made, not one Claude Code gave a call
+ *  of a Code Mode script */
+function isModelCallId(id: string | undefined): boolean {
+  return !!id && id.startsWith('toolu_') && !id.startsWith('toolu_cc_')
 }
 
 /** The tools a Code Mode script called, as its result lists them (`toolsUsed`) */
@@ -871,10 +887,10 @@ async function flush($: EngineInterface): Promise<void> {
   }
 }
 
-/** The fields that carry what the model, a tool or a person wrote, where a key or token can be */
-const TEXT_FIELDS = ['tool_response', 'error', 'answer', 'content', 'text', 'summary'] as const
 /** Shorter than this, a text can't hold a credential worth masking */
 const REDACT_MIN = 8
+/** Fields that name, count or locate, and never hold what someone wrote */
+const UNMASKED_FIELDS = new Set(['hook_event_name', 'session_id', 'tool_use_id', 'agent_id', 'cwd'])
 
 /** The text with the credentials Claude Code finds in it masked (`$.session.redact`, 2.1.332), or
  *  the text as it was where the engine can't mask it (an older one, or a text over its limit) */
@@ -887,19 +903,25 @@ async function redact($: EngineInterface, text: string): Promise<string> {
   }
 }
 
-/** A payload with the credentials in its texts and its tool input's text values masked, as the
- *  engine masks its own logs: the canvas and transcript panel show these, and screenshots travel */
+/** A value with the credentials in each of its texts masked, through objects and arrays */
+async function masked($: EngineInterface, value: unknown): Promise<unknown> {
+  if (typeof value === 'string') return redact($, value)
+  if (Array.isArray(value)) return Promise.all(value.map(v => masked($, v)))
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) out[k] = await masked($, v)
+    return out
+  }
+  return value
+}
+
+/** A payload with the credentials in its texts masked, as the engine masks its own logs: tool
+ *  inputs (an MCP call's headers among them), results, answers, task commands. The canvas and
+ *  transcript panel show these, and screenshots travel */
 async function redacted($: EngineInterface, payload: Payload): Promise<Payload> {
   const out: Payload = { ...payload }
-  for (const key of TEXT_FIELDS) {
-    const value = out[key]
-    if (typeof value === 'string') out[key] = await redact($, value)
-  }
-  const input = out.tool_input
-  if (input && typeof input === 'object' && !Array.isArray(input)) {
-    const masked: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(input)) masked[k] = typeof v === 'string' ? await redact($, v) : v
-    out.tool_input = masked
+  for (const [key, value] of Object.entries(payload)) {
+    if (!UNMASKED_FIELDS.has(key)) out[key] = await masked($, value)
   }
   return out
 }

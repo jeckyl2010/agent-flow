@@ -137,13 +137,18 @@ export function handleToolCallEnd(
   const taskId = typeof payload.taskId === 'string' ? payload.taskId : undefined
   const toolUseId = optString(payload.toolUseId)
   const toolsUsed = Array.isArray(payload.toolsUsed) ? payload.toolsUsed.filter((t): t is string => typeof t === 'string') : undefined
+  // A call a Code Mode script made, ending while the script runs on: its agent is still in the
+  // script, not thinking, and one failed call doesn't fail the script
+  const scriptId = optString(payload.script)
+  const runningScript = scriptId ? findByToolUseId(state, agentName, scriptId) : undefined
+  const isInScript = runningScript?.[1].state === 'running'
   const agent = state.agents.get(agentName)
 
   if (agent) {
     state.agents.set(agentName, {
       ...agent,
-      state: isError ? 'error' : 'thinking',
-      currentTool: undefined,
+      state: isInScript ? 'tool_calling' : isError ? 'error' : 'thinking',
+      currentTool: isInScript ? runningScript![1].toolName : undefined,
       pendingPermission: undefined, // allowed, or denied: either way no longer waiting
       // A measured count already includes the result; the next measurement moves it
       tokensUsed: agent.isTokensMeasured ? agent.tokensUsed : agent.tokensUsed + (tokenCost ?? 0),
@@ -185,8 +190,8 @@ export function handleToolCallEnd(
       }
     }
 
-    // Timeline block end
-    const entry = state.timelineEntries.get(agentName)
+    // Timeline block end: a script's call leaves the script's block running
+    const entry = isInScript ? undefined : state.timelineEntries.get(agentName)
     if (entry) {
       if (isError) {
         const lastBlock = entry.blocks.at(-1)

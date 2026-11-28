@@ -201,18 +201,20 @@ test('durations read as m:ss or h:mm:ss', () => {
   assert.equal(formatDuration(-4), '0:00')
 })
 
-test('between turns, what the Stop hook listed as left running is what you wait on', () => {
+test('between turns, a workflow the Stop hook listed as left running is what you wait on, until its status', () => {
   const h = timeHorizon([
     spawn,
     ev(0, 'message', { role: 'user' }),
     step(10, 'end_turn'),                                                         // 0-10 thinking
-    ev(10, 'background_tasks', { tasks: [{ type: 'shell', status: 'running' }, { type: 'monitor', status: 'running' }] }),
-    ev(40, 'message', { role: 'user' }),                                         // 10-40 tools: a dev server and a monitor
+    // A dev server and a monitor run on: you don't wait on them
+    ev(10, 'background_tasks', { tasks: [{ type: 'shell', status: 'running' }, { type: 'monitor', status: 'running' }, { type: 'workflow', status: 'running' }] }),
+    ev(30, 'workflow_status', { runId: 'run-1', status: 'completed' }),          // 10-30 subagents: the workflow
+    ev(40, 'message', { role: 'user' }),                                         // 30-40 waiting
     step(50, 'end_turn'),                                                         // 40-50 thinking
-    ev(50, 'background_tasks', { tasks: [{ type: 'workflow', status: 'running' }, { type: 'shell', status: 'completed' }] }),
-    ev(70, 'message', { role: 'user' }),                                         // 50-70 subagents: a workflow
-    step(80, 'end_turn'),                                                         // 70-80 thinking
-    ev(80, 'background_tasks', { tasks: [] }),                                    // 80-100 waiting: it all ended
-  ], 100)
-  assert.deepEqual(h.totals, { thinking: 30, tools: 30, subagents: 20, permission: 0, waiting: 20 })
+    ev(50, 'background_tasks', { tasks: [{ type: 'workflow', status: 'running' }] }),
+    ev(60, 'message', { role: 'user' }),                                         // 50-60 subagents
+    // This turn ends with no list (interrupted, or an older Claude Code): the last one is gone
+    step(70, 'end_turn'),                                                         // 60-70 thinking
+  ], 100)                                                                         // 70-100 waiting
+  assert.deepEqual(h.totals, { thinking: 30, tools: 0, subagents: 30, permission: 0, waiting: 40 })
 })

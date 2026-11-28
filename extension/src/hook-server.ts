@@ -69,6 +69,9 @@ interface HookPayload {
   /** PreToolUse, PostToolUse and PostToolUseFailure (mod only): the Code Mode script, by its REPL
    *  call's tool_use_id, that made this call */
   script_tool_use_id?: string
+  /** PreToolUse, PostToolUse and PostToolUseFailure (mod only): the skill or command whose inline
+   *  shell command this is, run as it loads (PreSkillShellCommand, 2.1.332) */
+  skill?: string
   /** PostToolUse of a REPL call (mod only): the tools its script called */
   tools_used?: string[]
   /** Stop (a command hook's) and BackgroundTasks (mod): what the main conversation left running
@@ -184,10 +187,13 @@ interface SessionHookState {
 const TOOLS_USED_MAX = 20
 
 /** A call's own id and the Code Mode script that made it, for the calls the canvas tells apart by
- *  them: a script's REPL call and the calls it made, which can be many of one tool at once */
+ *  them: a script's REPL call and the calls it made, which can be many of one tool at once, and a
+ *  skill's inline shell command, which runs beside the model's own shell calls. From the mod only:
+ *  without it the transcript watcher reports the same calls with no id, and the two must dedup */
 function scriptFields(payload: HookPayload): { toolUseId?: string; script?: string } {
-  const isScript = payload.tool_name === 'REPL'
-  if (!isScript && !payload.script_tool_use_id) return {}
+  if (payload.agent_flow_source !== 'mod') return {}
+  const isOwnCall = payload.tool_name === 'REPL' || !!payload.script_tool_use_id || !!payload.skill
+  if (!isOwnCall) return {}
   return {
     ...(payload.tool_use_id ? { toolUseId: payload.tool_use_id } : {}),
     ...(payload.script_tool_use_id ? { script: payload.script_tool_use_id } : {}),

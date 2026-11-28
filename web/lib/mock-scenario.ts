@@ -340,7 +340,7 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
   { time: 48.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Bash', result: '[BLOCKED] Refused without asking', tokenCost: 0, isError: true, blocked: true, unasked: true, errorMessage: 'Refused without asking: permissions.denyInsteadOfPrompting is on' } },
   // (Code Mode, 2.1.323+) One script counts the TODOs left in the new payment code: its card says
   // "Code" and how many calls it made, and they fly out of it, three Greps at once among them
-  { time: 50.0, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-1', args: 'const files = glob("src/payments/**/*.ts") (+6 lines)', inputData: { code: 'const files = glob("src/payments/**/*.ts")\nconst todos = await Promise.all(files.map(f => grep("TODO", f)))\n({ files: files.length, todos: todos.flat().length })' } } },
+  { time: 50.0, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-1', args: 'const files = glob("src/payments/**/*.ts") (+2 lines)', inputData: { code: 'const files = glob("src/payments/**/*.ts")\nconst todos = await Promise.all(files.map(f => grep("TODO", f)))\n({ files: files.length, todos: todos.flat().length })' } } },
   { time: 50.3, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Glob', toolUseId: 'repl_d1', script: 'tu-script-1', args: 'src/payments/**/*.ts' } },
   { time: 50.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Glob', toolUseId: 'repl_d1', script: 'tu-script-1', result: '3 files', tokenCost: 0 } },
   ...['stripe-adapter', 'paypal-adapter', 'payment-gateway'].flatMap((file, i) => [
@@ -363,8 +363,8 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
   { time: 60.4, type: 'subagent_dispatch', payload: { parent: 'orchestrator', child: 'docs-agent', task: 'Write the changelog entry' } },
   { time: 60.4, type: 'agent_spawn', payload: { name: 'docs-agent', parent: 'orchestrator', task: 'Write the changelog entry', model: 'claude-haiku-5-5', background: true } },
   { time: 60.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Agent', result: 'Async agent launched successfully', tokenCost: 40 } },
-  // (2.1.329) Its turn's Stop hook lists what it left running: the docs agent, and the dev server
-  // started earlier as a background shell
+  // (2.1.329) Its turn's Stop hook lists what it left running: the docs agent, which its own events
+  // follow, and the dev server started earlier as a background shell, which you don't wait on
   { time: 63.9, type: 'background_tasks', payload: { agent: 'orchestrator', tasks: [{ type: 'subagent', status: 'running' }, { type: 'shell', status: 'running' }] } },
   step(61.2, 'docs-agent', 'tool_use', 2600, 160, 0, 2200, 'low', 'claude-haiku-5-5'),
   { time: 61.6, type: 'tool_call_start', payload: { agent: 'docs-agent', tool: 'Read', args: 'CHANGELOG.md', inputData: { file_path: 'CHANGELOG.md' } } },

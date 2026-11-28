@@ -23,11 +23,13 @@ function tailPath(filePath: string, segments = 2): string {
   return String(filePath).split('/').slice(-segments).join('/')
 }
 
-/** A Code Mode script's first line of code, past blank lines and comments, and how many it has */
-function scriptHeadline(code: string): string {
+/** A Code Mode script's first line of code, past blank lines and comments, and how many follow it */
+export function scriptHeadline(code: string): string {
   const lines = code.split('\n').map(l => l.trim()).filter(l => l !== '')
-  const first = lines.find(l => !l.startsWith('//')) ?? lines[0] ?? ''
-  const more = lines.length > 1 ? ` (+${lines.length - 1} lines)` : ''
+  const at = Math.max(0, lines.findIndex(l => !l.startsWith('//')))
+  const first = lines[at] ?? ''
+  const after = lines.length - at - 1
+  const more = after > 0 ? ` (+${after} ${after === 1 ? 'line' : 'lines'})` : ''
   return (first.slice(0, ARGS_MAX - more.length) + more).slice(0, ARGS_MAX)
 }
 

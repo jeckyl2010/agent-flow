@@ -10,6 +10,7 @@ import * as os from 'os'
 import * as path from 'path'
 import { TranscriptParser } from '../src/transcript-parser'
 import { createWatchedSession } from '../src/watched-session'
+import { scriptHeadline } from '../src/tool-summarizer'
 import { CHARS_PER_TOKEN, ORCHESTRATOR_NAME, SYSTEM_PROMPT_BASE_TOKENS } from '../src/constants'
 
 const system = [{ type: 'text', text: 'You are Claude Code. '.repeat(1000) }]
@@ -66,5 +67,13 @@ describe('request records in a transcript', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('a Code Mode script’s headline', () => {
+  it('is its first line of code, and counts the lines after it', () => {
+    assert.equal(scriptHeadline('// count files\n// then sum\nconst n = 1'), 'const n = 1')
+    assert.equal(scriptHeadline('const files = glob("*.ts")\n\nfiles.length\n'), 'const files = glob("*.ts") (+1 line)')
+    assert.equal(scriptHeadline('a()\nb()\nc()'), 'a() (+2 lines)')
   })
 })

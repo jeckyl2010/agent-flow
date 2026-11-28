@@ -634,9 +634,13 @@ test('credentials in what is sent are masked as Claude Code masks its own logs',
   await $.tool.call({ tool: 'Bash', command: 'curl -H "x-api-key: sk-ant-secret" api', tool_use_id: 'tu-1' } as never)
   await clock.settle()
 
-  const [start, end] = posts.map(p => p.body)
+  await $.tool.call({ tool: 'mcp__crm__fetch', headers: { Authorization: 'Bearer sk-ant-secret' }, tool_use_id: 'tu-2' } as never)
+  await clock.settle()
+
+  const [start, end, mcp] = posts.map(p => p.body)
   expect(start!.tool_input).toEqual({ command: 'curl -H "x-api-key: [REDACTED]" api' })
   expect(end!.tool_response).toEqual('token: [REDACTED]')
+  expect(mcp!.tool_input).toEqual({ headers: { Authorization: 'Bearer [REDACTED]' } })
 })
 
 test('a Code Mode script is sent as its REPL call, the calls it made with it, and the tools it used', async ($, on) => {
@@ -645,6 +649,8 @@ test('a Code Mode script is sent as its REPL call, the calls it made with it, an
     if ((e.tool as string) !== 'REPL') return { result: { stdout: '2 a.txt' } as never, text: '2 a.txt' } as never
     // The engine runs the script, whose calls come back through the hooks while it runs
     await $.tool.call({ tool: 'Bash', command: 'wc -l a.txt', tool_use_id: 'repl_1' } as never)
+    // The model's own call beside the script, which the API gave its id
+    await $.tool.call({ tool: 'Read', file_path: 'b.txt', tool_use_id: 'toolu_01direct' } as never)
     return { result: { result: '2', toolsUsed: ['Bash'] } as never, text: '2' } as never
   })
 
@@ -657,10 +663,12 @@ test('a Code Mode script is sent as its REPL call, the calls it made with it, an
     ['PreToolUse', 'tu-script', undefined],
     ['PreToolUse', 'repl_1', 'tu-script'],
     ['PostToolUse', 'repl_1', 'tu-script'],
+    ['PreToolUse', 'toolu_01direct', undefined],
+    ['PostToolUse', 'toolu_01direct', undefined],
     ['PostToolUse', 'tu-script', undefined],
     ['PreToolUse', 'tu-after', undefined],
     ['PostToolUse', 'tu-after', undefined],
   ])
   expect(bodies[0]!.tool_input).toEqual({ code: 'const n = $`wc -l a.txt`.text()\nn' })
-  expect(bodies[3]!.tools_used).toEqual(['Bash'])
+  expect(bodies[5]!.tools_used).toEqual(['Bash'])
 })
