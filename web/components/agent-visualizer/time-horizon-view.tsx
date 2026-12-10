@@ -1,12 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { compactionLabel } from '@/lib/compaction'
-import { Z, type Agent, type SimulationEvent } from '@/lib/agent-types'
+import { Z, interruptionLabel, type Agent, type SimulationEvent } from '@/lib/agent-types'
 import { FRAME_RATE } from '@/lib/canvas-constants'
 import { frameLimiter } from '@/lib/frame-limiter'
 import { COLORS } from '@/lib/colors'
 import { formatCount, formatUsd } from '@/lib/utils'
 import {
-  timeHorizon, formatDuration, longest, predictConsumption, parallelism, runKey, TIME_KINDS,
+  timeHorizon, formatDuration, longest, predictConsumption, parallelism, runKey, missCausesLabel, TIME_KINDS,
   type Consumption, type ResumeMark, type TimeHorizon, type TimeKind,
 } from '@/lib/time-horizon'
 import { sessionCosts } from '@/lib/session-costs'
@@ -20,7 +20,7 @@ const KIND_STYLE: Record<TimeKind, { label: string; about: string }> = {
   tools: { label: 'Tools', about: 'Tools running: commands, reads, edits, searches' },
   subagents: { label: 'Subagents', about: 'Waiting on subagents it sent out' },
   permission: { label: 'Permission', about: 'A permission dialog waiting for you' },
-  waiting: { label: 'Waiting for you', about: 'Between turns: your move' },
+  waiting: { label: 'Waiting for you', about: 'Between turns, or a question or dialog waiting on you: your move' },
 }
 
 /**
@@ -259,6 +259,11 @@ function PromptCard({ h, index, at, bounds, onClose }: {
       <div className="text-[9px]" style={{ color: COLORS.textDim }}>
         T−{formatDuration(now - turn.start)}{turn.end === undefined ? ' · still running' : ''}
       </div>
+      {turn.interrupted && (
+        <div className="text-[9px]" style={{ color: COLORS.timePermission }}>
+          Interrupted: {interruptionLabel(turn.interrupted)}
+        </div>
+      )}
       <div className="mt-2 text-[11px] leading-snug whitespace-pre-wrap break-words max-h-[160px] overflow-y-auto"
         style={{ color: COLORS.textPrimary, fontStyle: prompt ? 'normal' : 'italic' }}>
         {prompt ?? 'Started before Agent Flow was watching, or without a message of yours'}
@@ -536,6 +541,11 @@ export const TimeHorizonView = memo(function TimeHorizonView({ events, agents, c
                   ? `your next message reuses ${formatCount(h.cache.tokens)} cached tokens`
                   : `your next message writes ${formatCount(h.cache.tokens)} tokens to it again`}
               </div>
+              {h.cache.lastMissCauses && h.cache.lastMissCauses.length > 0 && (
+                <div className="text-[9px] leading-snug mt-0.5" style={{ color: COLORS.textDim }}>
+                  Last miss: {missCausesLabel(h.cache.lastMissCauses)}
+                </div>
+              )}
               {cacheCost && (
                 <div className="text-[9px] leading-snug mt-0.5" style={{ color: COLORS.textDim }}>
                   {cacheWarm

@@ -136,6 +136,13 @@ interface HookPayload {
   /** False where auto-compaction won't run: turned off in the settings, or by DISABLE_COMPACT */
   auto_compact?: boolean
   rate_limits?: Array<{ kind: string; percentUsed: number; resetsAt?: string }>
+  /** The main conversation's prompt cache as the engine keeps it (2.1.333): warm or not, its
+   *  lifetime, the time left until it lapses, why it last missed and what a cold start writes */
+  prompt_cache?: { is_warm?: boolean; ttl_s?: number; expires_in_s?: number; last_miss_causes?: string[]; recache_tokens?: number }
+  // SessionState (mod only, 2.1.333): busy, waiting on the person (and on what) or idle
+  waiting_for?: string
+  // Interrupt (2.1.335): who stopped the turn (`source`), why (`reason`), and from where
+  via?: string
   // SessionStart (a command hook's, on a resume or fork) and SessionResume (mod): how long the
   // conversation sat, its context, and Claude Code's estimate of re-caching it
   source?: string
@@ -181,6 +188,20 @@ interface SessionHookState {
   usageTotals: Map<string, UsageTotals>
   /** A resume was shown: the command hook and the mod both report it */
   isResumeShown: boolean
+}
+
+/** The prompt cache as the web reads it, in the mod's own units: its lifetime and the time left
+ *  until it lapses, which the web places on its own clock */
+function promptCachePayload(cache: NonNullable<HookPayload['prompt_cache']>): Record<string, unknown> {
+  return {
+    ttl: cache.ttl_s, isWarm: cache.is_warm, expiresInS: cache.expires_in_s,
+    lastMissCauses: cache.last_miss_causes?.slice(0, 8), recacheTokens: cache.recache_tokens,
+  }
+}
+
+/** The tools a Code Mode script used, as its end lists them (mod only) */
+function toolsUsedFields(payload: HookPayload): { toolsUsed?: string[] } {
+  return Array.isArray(payload.tools_used) ? { toolsUsed: payload.tools_used.slice(0, TOOLS_USED_MAX) } : {}
 }
 
 /** The most tools a Code Mode script's end lists */
@@ -346,6 +367,15 @@ export class HookServer implements vscode.Disposable {
       case 'SessionEnd':
         this.handleSessionEnd(payload)
         break
+      case 'BridgeUnload':
+        this.handleBridgeUnload(payload)
+        break
+      case 'Interrupt':
+        this.handleInterrupt(payload)
+        break
+      case 'SessionState':
+        this.handleSessionState(payload)
+        break
       case 'ModelStep':
         this.handleModelStep(payload)
         break
@@ -483,7 +513,7 @@ export class HookServer implements vscode.Disposable {
         ...(payload.read_only === true ? { readOnly: true } : {}),
         ...(payload.background === true ? { background: true, ...(payload.task_id ? { taskId: payload.task_id } : {}) } : {}),
         ...scriptFields(payload),
-        ...(Array.isArray(payload.tools_used) ? { toolsUsed: payload.tools_used.slice(0, TOOLS_USED_MAX) } : {}),
+        ...toolsUsedFields(payload),
       },
     }, payload.session_id)
   }
@@ -502,6 +532,9 @@ export class HookServer implements vscode.Disposable {
         status,
         result: result.slice(0, RESULT_MAX),
         isError: status === 'failed',
+        // A Code Mode script that ran on past its receipt: its card, and the tools it used
+        ...scriptFields(payload),
+        ...toolsUsedFields(payload),
       },
     }, payload.session_id)
   }
@@ -513,6 +546,45 @@ export class HookServer implements vscode.Disposable {
       time: this.elapsedSeconds(payload.session_id),
       type: 'workflow_status',
       payload: { runId: payload.workflow_run_id, status: payload.status, ...(payload.summary ? { summary: payload.summary.slice(0, ARGS_MAX) } : {}) },
+    }, payload.session_id)
+  }
+
+  /** The bridge mod was turned off or uninstalled while the session goes on (2.1.333): the command
+   *  hooks and the transcript report it again */
+  private handleBridgeUnload(payload: HookPayload): void {
+    const state = this.sessionState.get(payload.session_id)
+    if (state) state.isModFed = false
+    forgetModSession(payload.session_id)
+    // No session.state comes after it: what it waited on is no longer known
+    this.emit({
+      time: this.elapsedSeconds(payload.session_id), type: 'session_state', payload: { status: 'idle' },
+    }, payload.session_id)
+  }
+
+  /** An interrupt ended the main conversation's turn (2.1.335): who stopped it, why and from where */
+  private handleInterrupt(payload: HookPayload): void {
+    this.emit({
+      time: this.elapsedSeconds(payload.session_id),
+      type: 'turn_interrupted',
+      payload: {
+        agent: ORCHESTRATOR_NAME,
+        source: payload.source || 'user',
+        reason: typeof payload.reason === 'string' ? payload.reason : 'other',
+        ...(payload.via ? { via: payload.via } : {}),
+      },
+    }, payload.session_id)
+  }
+
+  /** What the session is doing, as the engine records it (mod only, 2.1.333) */
+  private handleSessionState(payload: HookPayload): void {
+    if (payload.status !== 'busy' && payload.status !== 'waiting' && payload.status !== 'idle') return
+    this.emit({
+      time: this.elapsedSeconds(payload.session_id),
+      type: 'session_state',
+      payload: {
+        agent: ORCHESTRATOR_NAME, status: payload.status,
+        ...(payload.status === 'waiting' && payload.waiting_for ? { waitingFor: payload.waiting_for } : {}),
+      },
     }, payload.session_id)
   }
 
@@ -634,10 +706,13 @@ export class HookServer implements vscode.Disposable {
       payload: { child: childName, parent: parentName, summary: payload.answer?.slice(0, ARGS_MAX) || `${payload.agent_type} complete` },
     }, payload.session_id)
 
+    // Stopped (a workflow's agent Claude stopped while the run goes on, 2.1.333) or failed, where
+    // the mod said: not the same as done
+    const endReason = payload.reason === 'aborted' ? 'stopped' : payload.reason === 'error' ? 'failed' : undefined
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
       type: 'agent_complete',
-      payload: { name: childName },
+      payload: { name: childName, ...(endReason ? { endReason } : {}) },
     }, payload.session_id)
   }
 
@@ -795,6 +870,7 @@ export class HookServer implements vscode.Disposable {
         idleCompaction: payload.idle_compaction !== false,
         autoCompact: payload.auto_compact !== false,
         rateLimits: (payload.rate_limits ?? []).map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
+        ...(payload.prompt_cache ? { promptCache: promptCachePayload(payload.prompt_cache) } : {}),
       },
     }, payload.session_id)
   }
@@ -842,7 +918,6 @@ export class HookServer implements vscode.Disposable {
       type: 'agent_complete',
       payload: { name: ORCHESTRATOR_NAME, sessionEnd: true },
     }, payload.session_id)
-
     // Clean up per-session state to prevent unbounded Map growth
     this.sessionState.delete(payload.session_id)
     forgetModSession(payload.session_id)

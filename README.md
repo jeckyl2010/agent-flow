@@ -77,15 +77,23 @@ and transcripts only let Agent Flow guess. With it you get:
 - the context window, fill and usage as the API measured them, and your rate limits
 - answers and thinking as they stream
 - compactions as they start and end, and a subagent's own compaction point
-- agent teams, workflow runs (and when one is stopped or paused), resumed subagents, forks,
-  background agents, messages between agents, and the advisor's calls
+- agent teams, workflow runs (and when one is stopped or paused, or one of its agents is stopped
+  while the run goes on), resumed subagents, forks, background agents, messages between agents,
+  and the advisor's calls
 - MCP calls that go on in the background (a call still running after two minutes, or an MCP
   task its server runs), kept on the canvas until their result arrives
 - why a permission asks (the rule, hook or setting, and whether only you can approve it), which
   calls were read-only, which were blocked before they ran (and which were refused without
   asking anyone, as `permissions.denyInsteadOfPrompting` does), and why a turn was refused
 - what each compaction's summary cost, and what a resumed conversation's cache cost to rebuild
-- Code Mode scripts (experimental): a script's card and the tool calls it makes, flying out of it
+- the prompt cache as Claude Code keeps it: when it lapses, and why it last missed (the model,
+  effort or tools changed, it expired...)
+- who stopped an interrupted turn (you, another session or the system) and why, and what the
+  session waits on you for, which the time horizon counts as your time
+- Code Mode scripts (experimental): a script's card and the tool calls it makes, flying out of it,
+  also while a script runs on after its call has returned
+- a headless run (`claude -p`) waits at its exit until its last events are sent
+- Agent Flow goes back to the hooks and transcripts if you turn the mod off mid-session
 - a skill's inline shell commands as it loads
 - keys and tokens masked in what it sends, as Claude Code masks its own logs
 - a notification for a refused turn, a failed subagent, or a rate limit 90% used (turn it off

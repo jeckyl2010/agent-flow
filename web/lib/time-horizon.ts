@@ -9,7 +9,7 @@
  * running in the background is what you wait on: a background subagent, or a workflow the Stop hook
  * lists as left running, then an MCP call that went on in the background (2.1.319).
  */
-import { HIDDEN_TOOLS, type SimulationEvent } from './agent-types'
+import { HIDDEN_TOOLS, PERMISSION_PROMPT, parseInterruption, waitingForOf, type SimulationEvent, type TurnInterruption } from './agent-types'
 import { findModel } from './eco-impact'
 
 export type TimeKind = 'thinking' | 'tools' | 'subagents' | 'permission' | 'waiting'
@@ -31,6 +31,29 @@ export interface PromptCache {
   tokens: number
   /** The model that request ran on, whose prices a read or a rewrite pays */
   model?: string
+  /** As Claude Code keeps it (the bridge mod, 2.1.333), not worked out from the requests' usage */
+  isMeasured?: boolean
+  /** Why its latest miss likely happened, as Claude Code examined it (`model_changed`,
+   *  `ttl_expired_5m`...) */
+  lastMissCauses?: string[]
+}
+
+/** What a cause of a prompt cache miss is called */
+const MISS_CAUSES: Record<string, string> = {
+  system_prompt_changed: 'the system prompt changed', tools_changed: 'the tools changed',
+  model_changed: 'the model changed', fast_mode_changed: 'fast mode was switched',
+  cache_scope_or_ttl_changed: 'the cache settings changed', betas_changed: 'the API betas changed',
+  effort_changed: 'the effort changed', thinking_mode_changed: 'thinking was switched',
+  thinking_display_changed: 'thinking display changed', auto_mode_changed: 'auto mode was switched',
+  overage_changed: 'extra usage was switched', extra_body_changed: 'the request settings changed',
+  defer_loading_changed: 'deferred tools changed', messages_rewritten: 'the conversation was rewritten',
+  ttl_expired_5m: 'it lapsed after 5 minutes', ttl_expired_1h: 'it lapsed after an hour',
+  likely_server_side: 'likely on the server', unknown: 'unknown',
+}
+
+/** A prompt cache miss's likely causes, as a line says them */
+export function missCausesLabel(causes: readonly string[]): string {
+  return causes.map(c => MISS_CAUSES[c] ?? c.replaceAll('_', ' ')).join(', ')
 }
 
 export interface TimeHorizon {
@@ -107,6 +130,8 @@ export interface Turn {
   /** Tool calls the main agent made */
   tools: number
   outputTokens: number
+  /** An interrupt ended it (2.1.335): who stopped it, and why */
+  interrupted?: Pick<TurnInterruption, 'source' | 'reason'>
 }
 
 export interface CompactionMark {
@@ -162,8 +187,18 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
   let waitingPermission = false
   /** Running tool → when it started, per name: a name started twice runs until both end */
   const running = new Map<string, number[]>()
+  /** The cache as the requests' usage says it, and as Claude Code keeps it, which stands over it */
   let cache: PromptCache | undefined
+  let measuredCache: PromptCache | undefined
+  /** When the engine last measured the cache, and when a request's usage last moved it */
+  let measuredAt = -Infinity
+  let usageCacheAt = -Infinity
   let ttl = CACHE_5M
+  /** What the session waits on you for, as the engine records it (the bridge mod, 2.1.333) */
+  let waitingOn: string | undefined
+  /** Code Mode scripts that run on past their REPL call's receipt, by tool_use_id: their calls are
+   *  background work, not the turn's */
+  const backgroundScripts = new Set<string>()
   const emissions: Emission[] = []
   const turnLog: Turn[] = []
   const context: ContextSample[] = []
@@ -189,6 +224,9 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
   const runningKey = (p: Record<string, unknown>) => (str(p.toolUseId) ? `id:${str(p.toolUseId)}` : str(p.tool))
 
   const kindNow = (): TimeKind => {
+    // The engine's own word that the session waits on you: on a permission dialog, or on an
+    // answer, a dialog, a goal proposal
+    if (waitingOn) return waitingOn === PERMISSION_PROMPT ? 'permission' : 'waiting'
     // Between turns, a background subagent still out is the one working: you wait on it
     if (!inTurn) {
       if ([...out.values()].some(r => r.background) || workflowsLeft.size > 0) return 'subagents'
@@ -225,6 +263,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
     if (inTurn && turn && turn.end === undefined) turn.end = time
     inTurn = false
     waitingPermission = false
+    waitingOn = undefined
     running.clear()
   }
 
@@ -304,12 +343,19 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
     }
     const agent = str(p.agent) || str(p.name)
     if (agent !== main) continue
+    // A call of a script that runs on past its receipt is the script's background work: it starts
+    // no turn and runs no tool of one
+    if ((e.type === 'tool_call_start' || e.type === 'tool_call_end') && backgroundScripts.has(str(p.script))) continue
 
     switch (e.type) {
       case 'message':
         // Your message starts a turn. The model's doesn't: its answer is often reported just
         // after the request that ended the turn
-        if (p.role === 'user') beginTurn(e.time, str(p.content) || undefined)
+        if (p.role === 'user') {
+          // Your message answers whatever the session waited on, where a 'busy' went unseen
+          waitingOn = undefined
+          beginTurn(e.time, str(p.content) || undefined)
+        }
         break
       case 'tool_call_start': {
         const tool = str(p.tool)
@@ -336,7 +382,22 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
         if (p.background === true && p.isError !== true) {
           const key = backgroundKey(p)
           backgroundCalls.set(key, (backgroundCalls.get(key) ?? 0) + 1)
+          if (str(p.toolUseId)) backgroundScripts.add(str(p.toolUseId))
         }
+        break
+      }
+      case 'session_state':
+        waitingOn = waitingForOf(p)
+        // Busy again: a dialog that showed has been answered
+        if (p.status === 'busy') waitingPermission = false
+        break
+      case 'turn_interrupted': {
+        const turn = turnLog.at(-1)
+        if (inTurn && turn) {
+          const { source, reason } = parseInterruption(p, e.time)
+          turn.interrupted = { source, reason }
+        }
+        endTurn(e.time)
         break
       }
       case 'background_tasks': {
@@ -352,6 +413,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
         break
       }
       case 'tool_background_end': {
+        backgroundScripts.delete(str(p.toolUseId))
         const key = backgroundKey(p)
         const left = (backgroundCalls.get(key) ?? 0) - 1
         if (left > 0) backgroundCalls.set(key, left)
@@ -365,11 +427,31 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
         break
       case 'agent_idle':
         waitingPermission = false
+        waitingOn = undefined
         break
-      case 'session_measure':
+      case 'session_measure': {
         if (typeof p.autoCompact === 'boolean') isAutoCompactOff = !p.autoCompact
         compactThreshold = isAutoCompactOff ? undefined : num(p.compactThreshold) || compactThreshold
+        // The prompt cache as Claude Code keeps it (2.1.333): when it lapses, why it last missed,
+        // and what a cold start writes again
+        const pc = p.promptCache as Record<string, unknown> | undefined
+        if (pc && typeof pc === 'object') {
+          const life = num(pc.ttl) || measuredCache?.ttl || CACHE_5M
+          // Warm with no expiry given: a measurement follows a request, which refreshed it for its TTL
+          const left = typeof pc.expiresInS === 'number' ? pc.expiresInS : pc.isWarm === false ? 0 : pc.isWarm === true ? life : undefined
+          const causes = Array.isArray(pc.lastMissCauses) ? (pc.lastMissCauses as string[]) : []
+          measuredAt = e.time
+          measuredCache = {
+            ttl: life,
+            expiresAt: left !== undefined ? e.time + left : measuredCache?.expiresAt ?? e.time,
+            // Absent after a compaction until the next response: the requests' figure stands in
+            tokens: num(pc.recacheTokens),
+            isMeasured: true,
+            lastMissCauses: causes.length > 0 ? causes : measuredCache?.lastMissCauses,
+          }
+        }
         break
+      }
       case 'session_resume':
         resume = {
           time: e.time, source: str(p.source) || 'resume', idleSeconds: num(p.idleSeconds),
@@ -403,6 +485,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
         if (tokens > 0) {
           const startedAt = e.time - generationSeconds(str(p.model), num(usage.output_tokens))
           cache = { ttl, expiresAt: startedAt + ttl, tokens, model: str(p.model) || undefined }
+          usageCacheAt = e.time
         }
         // What the next request starts from: all it read, plus what it wrote
         const window = tokens + num(usage.input_tokens) + num(usage.output_tokens)
@@ -417,6 +500,16 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
     }
   }
   advance(now)
+  // Claude Code's own account of the cache stands over the one worked out from usage, unless usage
+  // is newer (the bridge turned off since); the requests still say which model reads it, and what
+  // it holds where the engine gave no figure
+  if (measuredCache && measuredAt >= usageCacheAt) {
+    cache = {
+      ...measuredCache,
+      tokens: measuredCache.tokens || cache?.tokens || 0,
+      ...(cache?.model ? { model: cache.model } : {}),
+    }
+  }
 
   // A turn's work: its time in segments other than waiting for you
   for (const turn of turnLog) {

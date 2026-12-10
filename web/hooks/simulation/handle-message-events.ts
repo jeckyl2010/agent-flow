@@ -36,6 +36,10 @@ export function handleMessage(
     }
   }
 
+  // Your message answers whatever the session waited on, where its 'busy' went unseen
+  const waiting = role === 'user' ? state.agents.get(agentName) : undefined
+  if (waiting?.waitingFor) state.agents.set(agentName, { ...waiting, waitingFor: undefined })
+
   // Update agent state and push message bubble to queue
   const msgAgent = state.agents.get(agentName)
   if (msgAgent) {

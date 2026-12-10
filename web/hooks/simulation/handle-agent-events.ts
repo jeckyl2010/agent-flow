@@ -4,7 +4,7 @@ import {
   emptyContextBreakdown,
   endsWithParent,
 } from '@/lib/agent-types'
-import { COLORS } from '@/lib/colors'
+import { COLORS, endReasonStyle } from '@/lib/colors'
 import { AGENT_SPAWN_DISTANCE } from '@/lib/canvas-constants'
 import { asWorkflow, latestOfRun, WORKFLOW_STEP_ANGLE } from '@/lib/workflow'
 import { pushTimelineBlock, type ProcessEventContext, type MutableEventState } from './process-event'
@@ -150,13 +150,18 @@ export function handleAgentComplete(
   const name = asString(payload.name)
   const agent = state.agents.get(name)
   if (agent && agent.state !== 'complete') {
-    state.agents.set(name, { ...agent, state: 'complete', completeTime: currentTime })
+    // Stopped (one agent of a workflow Claude stopped while the run goes on, 2.1.333) or failed,
+    // where the bridge mod said: not the same as done
+    const endReason = payload.endReason === 'stopped' || payload.endReason === 'failed' ? payload.endReason : undefined
+    const end = endReason ? endReasonStyle(endReason) : { label: 'Done', color: COLORS.complete }
+    state.agents.set(name, { ...agent, state: 'complete', completeTime: currentTime, ...(endReason ? { endReason } : {}) })
 
     const entry = state.timelineEntries.get(name)
     if (entry) {
-      pushTimelineBlock(entry, currentTime, { type: 'complete', label: 'Done', color: COLORS.complete, endTime: currentTime }, ctx)
+      pushTimelineBlock(entry, currentTime, { type: 'complete', label: end.label, color: end.color, endTime: currentTime }, ctx)
       entry.endTime = currentTime
     }
+    if (endReason) addMarker(state, agent, currentTime, endReason, end.color)
 
     const isSessionEnd = payload.sessionEnd === true
     const agentsToComplete = [name]
@@ -222,7 +227,9 @@ export function handleAgentIdle(
   const idleName = asString(payload.name)
   const idleAgent = state.agents.get(idleName)
   if (idleAgent && (idleAgent.state === 'tool_calling' || idleAgent.state === 'waiting_permission')) {
-    state.agents.set(idleName, { ...idleAgent, state: 'thinking', currentTool: undefined, pendingPermission: undefined })
+    state.agents.set(idleName, { ...idleAgent, state: 'thinking', currentTool: undefined, pendingPermission: undefined, waitingFor: undefined })
+  } else if (idleAgent?.waitingFor) {
+    state.agents.set(idleName, { ...idleAgent, waitingFor: undefined })
   }
 }
 

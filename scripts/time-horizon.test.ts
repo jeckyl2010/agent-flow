@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import type { SimulationEvent } from '../web/lib/agent-types'
-import { timeHorizon, formatDuration, longest, predictConsumption, parallelism } from '../web/lib/time-horizon'
+import { timeHorizon, formatDuration, longest, predictConsumption, parallelism, missCausesLabel } from '../web/lib/time-horizon'
 
 const ev = (time: number, type: SimulationEvent['type'], payload: Record<string, unknown> = {}): SimulationEvent =>
   ({ time, type, payload: { agent: 'orchestrator', ...payload } })
@@ -218,4 +218,103 @@ test('between turns, a workflow the Stop hook listed as left running is what you
     step(70, 'end_turn'),                                                         // 60-70 thinking
   ], 100)                                                                         // 70-100 waiting
   assert.deepEqual(h.totals, { thinking: 30, tools: 0, subagents: 30, permission: 0, waiting: 40 })
+})
+
+
+test('the engine’s word that the session waits on you: a permission dialog, or a question', () => {
+  const h = timeHorizon([
+    spawn,
+    ev(0, 'message', { role: 'user' }),
+    ev(5, 'tool_call_start', { tool: 'AskUserQuestion' }),                             // 0-5 thinking
+    ev(6, 'session_state', { status: 'waiting', waitingFor: 'input needed' }),        // 5-6 tools
+    ev(16, 'session_state', { status: 'busy' }),                                      // 6-16 waiting for you
+    ev(17, 'tool_call_end', { tool: 'AskUserQuestion' }),                             // 16-17 tools
+    ev(18, 'tool_call_start', { tool: 'Bash' }),                                      // 17-18 thinking
+    ev(19, 'session_state', { status: 'waiting', waitingFor: 'permission prompt' }),  // 18-19 tools
+    ev(25, 'session_state', { status: 'busy' }),                                      // 19-25 permission
+    ev(27, 'tool_call_end', { tool: 'Bash' }),                                        // 25-27 tools
+    step(30, 'end_turn'),                                                             // 27-30 thinking
+  ], 30)
+  assert.deepEqual(h.totals, { thinking: 9, tools: 5, subagents: 0, permission: 6, waiting: 10 })
+  assert.equal(h.turnLog[0]!.work, 20)
+})
+
+test('an interrupt ends the turn, and the turn says who stopped it', () => {
+  const h = timeHorizon([
+    spawn,
+    ev(0, 'message', { role: 'user', content: 'Refactor it all' }),
+    ev(2, 'tool_call_start', { tool: 'Bash' }),
+    ev(8, 'turn_interrupted', { source: 'user', reason: 'stop', via: 'terminal' }),
+  ], 20)
+  assert.deepEqual(h.turnLog[0]!.interrupted, { source: 'user', reason: 'stop' })
+  assert.equal(h.turnLog[0]!.end, 8)
+  assert.equal(h.totals.waiting, 12)
+})
+
+test('the prompt cache as Claude Code keeps it stands over the one worked out from usage', () => {
+  const h = timeHorizon([
+    spawn,
+    ev(0, 'message', { role: 'user' }),
+    step(10, 'end_turn', { cache_read_input_tokens: 40_000, cache_creation_input_tokens: 2_000 }),
+    ev(11, 'session_measure', { contextWindow: 1_000_000, promptCache: {
+      ttl: 3600, isWarm: true, expiresInS: 3590, lastMissCauses: ['model_changed'], recacheTokens: 42_500,
+    } }),
+  ], 20)
+  assert.equal(h.cache!.isMeasured, true)
+  assert.equal(h.cache!.ttl, 3600)
+  assert.equal(h.cache!.expiresAt, 11 + 3590)
+  assert.equal(h.cache!.tokens, 42_500)
+  assert.equal(h.cache!.model, 'unknown-model')
+  assert.deepEqual(h.cache!.lastMissCauses, ['model_changed'])
+  assert.equal(missCausesLabel(['model_changed', 'ttl_expired_5m']), 'the model changed, it lapsed after 5 minutes')
+})
+
+test('a Code Mode script that runs on past its receipt is background work: its calls start no turn', () => {
+  const h = timeHorizon([
+    spawn,
+    ev(0, 'message', { role: 'user' }),
+    ev(1, 'tool_call_start', { tool: 'REPL', toolUseId: 'tu-s' }),
+    ev(2, 'tool_call_end', { tool: 'REPL', toolUseId: 'tu-s', background: true, taskId: 'eval-4' }),
+    step(4, 'end_turn'),
+    ev(10, 'tool_call_start', { tool: 'Bash', toolUseId: 'repl_1', script: 'tu-s' }),
+    ev(14, 'tool_call_end', { tool: 'Bash', toolUseId: 'repl_1', script: 'tu-s' }),
+    ev(20, 'tool_background_end', { tool: 'REPL', toolUseId: 'tu-s', taskId: 'eval-4', status: 'completed' }),
+  ], 30)
+  assert.equal(h.turns, 1)
+  // From the turn's end until the script settles, it is a tool still at work; then you're waited on
+  assert.deepEqual(h.totals, { thinking: 3, tools: 17, subagents: 0, permission: 0, waiting: 10 })
+})
+
+test('a cache usage moved after the last measurement stands over it; a warm one with no expiry lasts its TTL', () => {
+  const stale = timeHorizon([
+    spawn,
+    ev(0, 'message', { role: 'user' }),
+    ev(1, 'session_measure', { promptCache: { ttl: 300, isWarm: true, expiresInS: 300 } }),
+    step(10, 'end_turn'),
+    // The bridge turned off: requests go on, no measurement follows them
+    ev(900, 'message', { role: 'user' }),
+    step(910, 'end_turn', { cache_read_input_tokens: 40_000 }),
+  ], 920)
+  assert.equal(stale.cache!.isMeasured, undefined)
+  assert.ok(stale.cache!.expiresAt > 910)
+
+  const warm = timeHorizon([
+    spawn,
+    ev(0, 'message', { role: 'user' }),
+    ev(5, 'session_measure', { promptCache: { ttl: 3600, isWarm: true } }),
+  ], 10)
+  assert.equal(warm.cache!.expiresAt, 5 + 3600)
+})
+
+test('your message ends a wait the engine reported, where its busy went unseen', () => {
+  const h = timeHorizon([
+    spawn,
+    ev(0, 'message', { role: 'user' }),
+    ev(2, 'session_state', { status: 'waiting', waitingFor: 'permission prompt' }),
+    step(4, 'end_turn'),
+    ev(10, 'message', { role: 'user' }),
+    step(20, 'end_turn'),
+  ], 30)
+  assert.equal(h.totals.permission, 2)
+  assert.equal(h.totals.thinking, 2 + 10)
 })

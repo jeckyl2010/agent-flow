@@ -8,6 +8,11 @@
 import type { AgentState, ContextBreakdown } from './agent-types'
 
 // Holographic Color Palette
+/** How an agent that didn't run to its end is shown: its timeline block, its marker, its card */
+export function endReasonStyle(reason: 'stopped' | 'failed'): { label: string; color: string } {
+  return reason === 'failed' ? { label: 'Failed', color: COLORS.error } : { label: 'Stopped', color: COLORS.paused }
+}
+
 export const COLORS = {
   // Background
   void: '#050510',
