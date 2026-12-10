@@ -263,16 +263,27 @@ const minutesAhead = (m: number) => new Date(Date.now() + m * 60_000).toISOStrin
 const REVIEWED_FILES = ['src/services/stripe-adapter.ts', 'src/services/paypal-adapter.ts', 'src/services/payment-gateway.ts']
 const REVIEW_FINDINGS = ['No issues: errors map to PaymentError', 'Capture has no idempotency key: a retry can charge twice', 'Retries back off as they should']
 
-/** One agent of the review workflow's run: it reads its file, says what it found, and ends */
+/** One agent of the review workflow's run: it reads its file, says what it found, and ends. The
+ *  last one Claude stops while the run goes on (2.1.333): the gateway's retries were reviewed already */
 function reviewAgent(file: string, index: number, start: number): SimulationEvent[] {
   const name = `Review an adapter #${index}`
   const finding = REVIEW_FINDINGS[index - 1]
-  return [
+  const opening: SimulationEvent[] = [
     { time: start, type: 'subagent_dispatch', payload: { parent: 'orchestrator', child: name, task: 'Review an adapter' } },
     { time: start, type: 'agent_spawn', payload: { name, parent: 'orchestrator', task: 'Review an adapter', model: 'claude-haiku-5-5', workflow: { runId: 'wf_7f3a', index } } },
     { time: start + 1.2, type: 'tool_call_start', payload: { agent: name, tool: 'Read', args: file, inputData: { file_path: file } } },
     { time: start + 1.5, type: 'tool_call_end', payload: { agent: name, tool: 'Read', result: `${file}: read`, tokenCost: 900 } },
     step(start + 1.1, name, 'tool_use', 2400, 140, 0, 2000, 'medium', 'claude-haiku-5-5'),
+  ]
+  if (index === REVIEWED_FILES.length) {
+    return [
+      ...opening,
+      { time: start + 2.6, type: 'subagent_return', payload: { child: name, parent: 'orchestrator', summary: 'Stopped: the gateway was reviewed with the PayPal adapter' } },
+      { time: start + 2.6, type: 'agent_complete', payload: { name, endReason: 'stopped' } },
+    ]
+  }
+  return [
+    ...opening,
     step(start + 4.6, name, 'end_turn', 1200, 420, 4400, 0, 'medium', 'claude-haiku-5-5'),
     { time: start + 4.8, type: 'subagent_return', payload: { child: name, parent: 'orchestrator', summary: finding } },
     { time: start + 4.8, type: 'agent_complete', payload: { name } },
@@ -300,6 +311,19 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
   { time: 0.5, type: 'context_compaction', payload: { agent: 'orchestrator', phase: 'end', trigger: 'manual', tokensBefore: 412_377, tokensAfter: 21_050, durationMs: 24_800, at: minutesAgo(75), isHistory: true } },
   { time: 0.5, type: 'context_compaction', payload: { agent: 'orchestrator', phase: 'end', trigger: 'idle', tokensBefore: 233_918, tokensAfter: 16_402, durationMs: 22_100, at: minutesAgo(130), isHistory: true } },
 
+  // (2.1.333) The prompt cache as Claude Code keeps it: the switch to extra-high effort missed it,
+  // and it says so; then warm for an hour from each request
+  { time: 22.6, type: 'session_measure', payload: { agent: 'orchestrator', contextWindow: 1_000_000, compactThreshold: 835_000, idleCompactMin: 50_000, rateLimits: [],
+    promptCache: { ttl: 3600, isWarm: true, expiresInS: 3600, lastMissCauses: ['effort_changed'], recacheTokens: 24_200 } } },
+  { time: 63.9, type: 'session_measure', payload: { agent: 'orchestrator', contextWindow: 1_000_000, compactThreshold: 835_000, idleCompactMin: 50_000, rateLimits: [],
+    promptCache: { ttl: 3600, isWarm: true, expiresInS: 3600, recacheTokens: 48_400 } } },
+
+  // (2.1.335) You start another turn while the docs agent works, and stop it: the Interrupt hook
+  // says who stopped it, and the turn's card says so
+  { time: 65.4, type: 'message', payload: { agent: 'orchestrator', role: 'user', content: 'Also add Adyen' } },
+  { time: 65.9, type: 'turn_interrupted', payload: { agent: 'orchestrator', source: 'user', reason: 'stop', via: 'terminal' } },
+  { time: 66.0, type: 'agent_idle', payload: { name: 'orchestrator' } },
+
   // The advisor, a tool the API runs itself, weighs in on the plan
   { time: 8.4, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'advisor', args: 'Strategy pattern or one adapter per provider?', inputData: { question: 'Strategy pattern or one adapter per provider?' } } },
   { time: 9.3, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'advisor', result: 'A gateway interface with one adapter per provider: webhooks differ too much to share', tokenCost: 400 } },
@@ -317,7 +341,7 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
   // A workflow script reviews each adapter, one Haiku 5.5 agent per file, while the tests are written
   { time: 33.4, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Workflow', args: 'review-adapters', inputData: { name: 'review-adapters' } } },
   ...REVIEWED_FILES.flatMap((file, i) => reviewAgent(file, i + 1, 34.0 + i * 0.6)),
-  { time: 42.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Workflow', result: '3 adapters reviewed: PayPal capture needs an idempotency key', tokenCost: 300 } },
+  { time: 42.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Workflow', result: '2 adapters reviewed, 1 agent stopped: PayPal capture needs an idempotency key', tokenCost: 300 } },
 
   // The finding goes back to the research agent, finished long since: it is resumed, the same agent
   { time: 42.9, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'SendMessage', args: 'research-agent: how does PayPal make a capture idempotent?', inputData: { to: 'research-agent', message: 'How does PayPal make a capture idempotent?' } } },
@@ -348,10 +372,21 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
     { time: 51.6 + i * 0.2, type: 'tool_call_end' as const, payload: { agent: 'orchestrator', tool: 'Grep', toolUseId: `repl_d${i + 2}`, script: 'tu-script-1', result: `${i} matches`, tokenCost: 0 } },
   ]),
   { time: 52.4, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-1', result: '{ files: 3, todos: 3 }', tokenCost: 40, toolsUsed: ['Glob', 'Grep'] } },
+  // (Code Mode's async lane, 2.1.341) A second script starts the end-to-end tests: its REPL call
+  // answers with a receipt at once, and the script runs on beside the agent, its card and its call
+  // kept, until a Poll brings its settle
+  { time: 53.0, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-2', args: 'const run = await $`npm run test:e2e` (+1 line)', inputData: { code: 'const run = await $`npm run test:e2e`\n({ passed: run.exitCode === 0 })' } } },
+  { time: 53.3, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-2', result: '(dispatched #12)', tokenCost: 10, background: true, taskId: 'eval-12' } },
+  { time: 53.6, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Bash', toolUseId: 'repl_e1', script: 'tu-script-2', args: 'npm run test:e2e' } },
+  { time: 57.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Bash', toolUseId: 'repl_e1', script: 'tu-script-2', result: '6 passed', tokenCost: 0 } },
+  { time: 58.2, type: 'tool_background_end', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-2', taskId: 'eval-12', status: 'completed', result: '{ passed: true }', toolsUsed: ['Bash'] } },
   { time: 66.2, type: 'tool_background_end', payload: { agent: 'orchestrator', tool: 'mcp__staging__deploy_preview', taskId: 'deploy-41', status: 'completed', result: 'Preview live at payments.preview.example.com' } },
 
   // The schema needs the new providers: a PreToolUse hook asks before any migration runs, and only
   // you can answer it, not auto mode's classifier
+  // (2.1.333) The engine says the session waits on you, and on what, until it is busy again
+  { time: 56.8, type: 'session_state', payload: { agent: 'orchestrator', status: 'waiting', waitingFor: 'permission prompt' } },
+  { time: 58.5, type: 'session_state', payload: { agent: 'orchestrator', status: 'busy' } },
   { time: 56.8, type: 'permission_requested', payload: { agent: 'orchestrator', tool: 'Bash', args: 'npx prisma migrate dev --name payment_providers', message: 'Bash: npx prisma migrate dev --name payment_providers', title: 'Permission needed', why: 'A PreToolUse hook asks: migrations change the shared database · only you can approve it' } },
   { time: 58.6, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Bash', args: 'npx prisma migrate dev --name payment_providers', inputData: { command: 'npx prisma migrate dev --name payment_providers' } } },
   { time: 59.3, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Bash', result: 'Applied migration 20261006_payment_providers', tokenCost: 150 } },

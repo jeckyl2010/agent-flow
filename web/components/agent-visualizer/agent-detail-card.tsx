@@ -1,6 +1,7 @@
 import { workflowStatusLabel } from '@/lib/workflow'
-import { CARD, Z, type AgentState, type Compaction, type TurnFailure, type WorkflowPlace } from '@/lib/agent-types'
-import { COLORS, getStateColor } from '@/lib/colors'
+import type { ReactNode } from 'react'
+import { CARD, Z, PERMISSION_PROMPT, interruptionLabel, type AgentState, type Compaction, type TurnFailure, type TurnInterruption, type WorkflowPlace } from '@/lib/agent-types'
+import { COLORS, endReasonStyle, getStateColor } from '@/lib/colors'
 import { formatTokens, formatModelName } from '@/lib/utils'
 import { compactionLabel } from '@/lib/compaction'
 import { GlassCard } from './glass-card'
@@ -28,8 +29,20 @@ interface AgentDetailCardProps {
     compactions?: Compaction[]
     compactThreshold?: number
     failure?: TurnFailure
+    endReason?: 'stopped' | 'failed'
+    interruption?: TurnInterruption
+    waitingFor?: string
   }
   onClose: () => void
+}
+
+/** A bordered line on the card in one color: what the agent waits on, or how it ended */
+function Notice({ color, children }: { color: string; children: ReactNode }) {
+  return (
+    <div className="mb-3 px-2 py-1.5 rounded text-[10px] font-mono" style={{ border: `1px solid ${color}`, color }}>
+      {children}
+    </div>
+  )
 }
 
 /** Where the context compacts, and what its compactions did */
@@ -149,6 +162,25 @@ export function AgentDetailCard({
           Waiting for you to allow {agent.pendingPermission}
           {agent.permissionWhy && <div className="mt-1 opacity-75">{agent.permissionWhy}</div>}
         </div>
+      )}
+
+      {/* The session waits on you for something other than a permission (the engine's word) */}
+      {agent.waitingFor && agent.waitingFor !== PERMISSION_PROMPT && agent.state !== 'waiting_permission' && (
+        <Notice color={COLORS.waiting_permission}>Waiting on you: {agent.waitingFor}</Notice>
+      )}
+
+      {/* It was stopped, or failed, rather than ran to its end */}
+      {agent.endReason && (
+        <Notice color={endReasonStyle(agent.endReason).color}>
+          {agent.endReason === 'failed' ? 'Failed' : 'Stopped before its end'}
+        </Notice>
+      )}
+
+      {/* Its latest turn was interrupted, and by whom */}
+      {agent.interruption && agent.state !== 'thinking' && agent.state !== 'tool_calling' && (
+        <Notice color={COLORS.paused}>
+          Turn {interruptionLabel(agent.interruption)}{agent.interruption.via === 'client' ? ' (from an app)' : ''}
+        </Notice>
       )}
 
       {/* Its latest turn ended without an answer */}

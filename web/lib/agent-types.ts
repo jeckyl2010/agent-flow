@@ -102,6 +102,52 @@ export interface Agent {
   permissionWhy?: string
   /** Its latest turn that ended without an answer: a refusal or an API error */
   failure?: TurnFailure
+  /** How it ended where it didn't run to its end (the bridge mod): `stopped`, such as one agent of a
+   *  workflow Claude stopped while the run goes on (2.1.333), or `failed` */
+  endReason?: 'stopped' | 'failed'
+  /** The main agent: its latest turn an interrupt ended, and who stopped it (2.1.335) */
+  interruption?: TurnInterruption
+  /** The main agent: what the session waits on you for while it does, as the engine records it
+   *  (`permission prompt`, `input needed`, `dialog open`...: the bridge mod, 2.1.333) */
+  waitingFor?: string
+}
+
+/** What the engine says the session waits on while a permission dialog shows (2.1.333) */
+export const PERMISSION_PROMPT = 'permission prompt'
+
+/** What the session waits on you for, from a `session_state` event: undefined unless it waits */
+export function waitingForOf(payload: Record<string, unknown>): string | undefined {
+  if (payload.status !== 'waiting') return undefined
+  return typeof payload.waitingFor === 'string' && payload.waitingFor ? payload.waitingFor : 'input needed'
+}
+
+/** A `turn_interrupted` event's interruption, its values narrowed to the ones Claude Code sends */
+export function parseInterruption(payload: Record<string, unknown>, time: number): TurnInterruption {
+  const { source, reason, via } = payload
+  return {
+    time,
+    source: source === 'session' || source === 'system' ? source : 'user',
+    reason: reason === 'stop' || reason === 'permission_denied' || reason === 'rewind' ? reason : 'other',
+    ...(via === 'terminal' || via === 'client' ? { via } : {}),
+  }
+}
+
+/** What an interruption's marker says: who stopped the turn, or what did */
+export function interruptionLabel(i: { source: string; reason: string }): string {
+  if (i.reason === 'rewind') return 'rewound'
+  if (i.reason === 'permission_denied') return 'stopped: permission denied'
+  return i.source === 'session' ? 'stopped by another session' : i.source === 'system' ? 'stopped by the system' : 'stopped by you'
+}
+
+/** A turn an interrupt ended, as Claude Code's Interrupt hook says (2.1.335) */
+export interface TurnInterruption {
+  time: number
+  /** Who stopped it: you, another session's Claude, or the system (a hook, a plugin, a check) */
+  source: 'user' | 'session' | 'system'
+  /** What ended it: a Stop, a denied permission, a rewind, or something else */
+  reason: 'stop' | 'permission_denied' | 'rewind' | 'other'
+  /** At this terminal, or a request from an app, a phone, an SDK program or a service */
+  via?: 'terminal' | 'client'
 }
 
 /** A context compaction: the conversation summarized, and what it is now */
@@ -389,6 +435,8 @@ export interface SimulationEvent {
     | 'tool_background_end'
     | 'workflow_status'
     | 'background_tasks'
+    | 'turn_interrupted'
+    | 'session_state'
   payload: Record<string, unknown>
   sessionId?: string
 }

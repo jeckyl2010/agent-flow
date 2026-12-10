@@ -29,6 +29,8 @@ export type AgentEventType =
   | 'tool_background_end'
   | 'workflow_status'
   | 'background_tasks'
+  | 'turn_interrupted'
+  | 'session_state'
   | 'error'
 
 export interface AgentEvent {

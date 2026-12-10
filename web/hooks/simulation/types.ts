@@ -93,6 +93,8 @@ export function edgeId(from: string, to: string): string {
 export function asString(v: unknown, fallback = ''): string { return typeof v === 'string' ? v : fallback }
 export function asNumber(v: unknown, fallback = 0): number { return typeof v === 'number' ? v : fallback }
 export function asBoolean(v: unknown, fallback = false): boolean { return typeof v === 'boolean' ? v : fallback }
+/** The strings of an array, or undefined where it isn't one */
+export function asStringArray(v: unknown): string[] | undefined { return Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string') : undefined }
 
 // ── Truncation length constants ──────────────────────────────────────
 export const LABEL_LEN_SHORT = 25

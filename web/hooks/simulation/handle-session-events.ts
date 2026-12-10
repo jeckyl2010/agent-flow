@@ -1,4 +1,4 @@
-import type { Agent, RateLimit, SessionResume } from '@/lib/agent-types'
+import { interruptionLabel, parseInterruption, waitingForOf, type Agent, type RateLimit, type SessionResume } from '@/lib/agent-types'
 import { COLORS } from '@/lib/colors'
 import { compactionLabel, foldCompaction } from '@/lib/compaction'
 import { asString, asNumber, asBoolean } from './types'
@@ -99,6 +99,27 @@ export function handleSessionResume(
   }
   state.agents.set(main.id, { ...main, resume })
   addMarker(state, main, currentTime, resume.source === 'fork' ? 'forked' : 'resumed', COLORS.complete)
+}
+
+/** An interrupt ended the main conversation's turn (2.1.335): who stopped it, why and from where */
+export function handleTurnInterrupted(
+  payload: Record<string, unknown>,
+  currentTime: number,
+  state: MutableEventState,
+): void {
+  const main = findMain(state.agents)
+  if (!main) return
+  const interruption = parseInterruption(payload, currentTime)
+  state.agents.set(main.id, { ...main, interruption, waitingFor: undefined })
+  addMarker(state, main, currentTime, interruptionLabel(interruption), COLORS.paused)
+}
+
+/** What the session is doing, as the engine records it (2.1.333): while it waits on you, on what */
+export function handleSessionState(payload: Record<string, unknown>, state: MutableEventState): void {
+  const main = findMain(state.agents)
+  if (!main) return
+  const waitingFor = waitingForOf(payload)
+  if (waitingFor !== main.waitingFor) state.agents.set(main.id, { ...main, waitingFor })
 }
 
 /** A message one agent sent another (SendMessage): drawn from the sender to the recipient */

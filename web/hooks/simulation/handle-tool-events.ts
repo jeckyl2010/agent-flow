@@ -2,7 +2,7 @@ import { COLORS } from '@/lib/colors'
 import { HIDDEN_TOOLS, type ToolCallNode } from '@/lib/agent-types'
 import { TOOL_DEDUP_WINDOW_S } from '@/lib/canvas-constants'
 import { pushTimelineBlock, type ProcessEventContext, type MutableEventState } from './process-event'
-import { appendConversation, asString, asBoolean, LABEL_LEN_PARTICLE, LABEL_LEN_TIMELINE } from './types'
+import { appendConversation, asString, asBoolean, asStringArray, LABEL_LEN_PARTICLE, LABEL_LEN_TIMELINE } from './types'
 
 const optString = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
 
@@ -49,18 +49,18 @@ export function handleToolCallStart(
     }
     if (isDuplicate) return
 
+    // A script's call flies out of the script's card, around it rather than its agent
+    const script = scriptId ? findByToolUseId(state, agentName, scriptId) : undefined
+    // A script that runs on past its REPL call's receipt (the async lane) works beside its agent,
+    // which goes on with its turn, or waits for you: its calls leave the agent's state as it is
+    const isBesideAgent = script?.[1].background === true
     state.agents.set(agentName, {
       ...agent,
-      state: 'tool_calling',
-      currentTool: toolName,
-      pendingPermission: undefined,
+      ...(isBesideAgent ? {} : { state: 'tool_calling' as const, currentTool: toolName, pendingPermission: undefined }),
       toolCalls: agent.toolCalls + 1
     })
 
     const toolId = toolUseId ? `tool-${agentName}-${toolUseId}` : `tool-${agentName}-${toolName}-${currentTime}`
-
-    // A script's call flies out of the script's card, around it rather than its agent
-    const script = scriptId ? findByToolUseId(state, agentName, scriptId) : undefined
     const pos = ctx.findToolSlot(script ? { ...agent, x: script[1].x, y: script[1].y } : agent, state.agents, state.toolCalls, currentTime)
     if (script) state.toolCalls.set(script[0], { ...script[1], scriptCalls: (script[1].scriptCalls ?? 0) + 1 })
 
@@ -136,20 +136,26 @@ export function handleToolCallEnd(
   const background = !isError && payload.background === true
   const taskId = typeof payload.taskId === 'string' ? payload.taskId : undefined
   const toolUseId = optString(payload.toolUseId)
-  const toolsUsed = Array.isArray(payload.toolsUsed) ? payload.toolsUsed.filter((t): t is string => typeof t === 'string') : undefined
+  const toolsUsed = asStringArray(payload.toolsUsed)
   // A call a Code Mode script made, ending while the script runs on: its agent is still in the
   // script, not thinking, and one failed call doesn't fail the script
   const scriptId = optString(payload.script)
   const runningScript = scriptId ? findByToolUseId(state, agentName, scriptId) : undefined
-  const isInScript = runningScript?.[1].state === 'running'
+  // A script that runs on past its receipt (the async lane) works beside its agent: its calls'
+  // ends leave the agent's state, and its timeline, as they are
+  const isScriptRunning = runningScript?.[1].state === 'running'
+  const isBesideAgent = isScriptRunning && runningScript![1].background === true
+  const isInScript = isScriptRunning && !isBesideAgent
   const agent = state.agents.get(agentName)
 
   if (agent) {
     state.agents.set(agentName, {
       ...agent,
-      state: isInScript ? 'tool_calling' : isError ? 'error' : 'thinking',
-      currentTool: isInScript ? runningScript![1].toolName : undefined,
-      pendingPermission: undefined, // allowed, or denied: either way no longer waiting
+      ...(isBesideAgent ? {} : {
+        state: isInScript ? 'tool_calling' as const : isError ? 'error' as const : 'thinking' as const,
+        currentTool: isInScript ? runningScript![1].toolName : undefined,
+        pendingPermission: undefined, // allowed, or denied: either way no longer waiting
+      }),
       // A measured count already includes the result; the next measurement moves it
       tokensUsed: agent.isTokensMeasured ? agent.tokensUsed : agent.tokensUsed + (tokenCost ?? 0),
       ...(readOnly ? { readOnlyCalls: (agent.readOnlyCalls ?? 0) + 1 } : {}),
@@ -191,7 +197,7 @@ export function handleToolCallEnd(
     }
 
     // Timeline block end: a script's call leaves the script's block running
-    const entry = isInScript ? undefined : state.timelineEntries.get(agentName)
+    const entry = isScriptRunning ? undefined : state.timelineEntries.get(agentName)
     if (entry) {
       if (isError) {
         const lastBlock = entry.blocks.at(-1)
@@ -239,20 +245,29 @@ export function handleToolBackgroundEnd(
   const status = asString(payload.status, 'completed')
   const result = asString(payload.result, status)
   const isError = asBoolean(payload.isError)
+  // A Code Mode script that ran on past its receipt: its card by its id, and the tools it used
+  const toolUseId = optString(payload.toolUseId)
+  const toolsUsed = asStringArray(payload.toolsUsed)
 
   let found: [string, ToolCallNode] | undefined
-  for (const entry of state.toolCalls) {
-    const tc = entry[1]
-    if (!tc.background || tc.state !== 'running' || tc.agentId !== agentName || tc.toolName !== toolName) continue
-    if (taskId && tc.taskId && tc.taskId !== taskId) continue
-    found = entry
-    break
+  if (toolUseId) {
+    const byId = findByToolUseId(state, agentName, toolUseId)
+    found = byId?.[1].background && byId[1].state === 'running' ? byId : undefined
+  } else {
+    for (const entry of state.toolCalls) {
+      const tc = entry[1]
+      if (!tc.background || tc.state !== 'running' || tc.agentId !== agentName || tc.toolName !== toolName) continue
+      if (taskId && tc.taskId && tc.taskId !== taskId) continue
+      found = entry
+      break
+    }
   }
   if (found) {
     const [id, tc] = found
     state.toolCalls.set(id, {
       ...tc, state: isError ? 'error' : 'complete', completeTime: currentTime, result,
       errorMessage: isError ? result : undefined,
+      ...(toolsUsed ? { toolsUsed } : {}),
     })
     state.particles.push({
       id: `p-tr-${currentTime}-${id}`,

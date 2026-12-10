@@ -57,11 +57,16 @@ A session can be seen by all three Claude Code sources at once. Each fact has on
 | Permission requests | the mod, when the dialog shows | guessed: a tool call pending for a while with the file quiet |
 | Usage, cost, context fill, rate limits | the mod, as the API measured them | the transcript's `message.usage` |
 | Compactions | the mod, as they start and end | the transcript's `compact_boundary`, after the fact |
+| The prompt cache | the mod, as the engine keeps it | the requests' cache usage, worked out |
 | Streaming answers and thinking | the mod | the transcript, entry by entry |
 | What the context holds (system prompt, messages, results) | the transcript | the transcript |
 
-`mod-sessions.ts` records which sessions the mod reports. For those, the host drops the command
-hooks' payloads, `transcript-parser.ts`, `subagent-watcher.ts` and `permission-detection.ts` stop
+`mod-sessions.ts` records which sessions the mod reports, until the mod is turned off or
+uninstalled mid-session: its `session.end` then has the reason `unload`, and it sends
+`BridgeUnload` rather than `SessionEnd`, so the session goes on, back on the hooks and
+transcripts. It sends it at once and nothing after it, and the host marks the session idle, as no
+`session.state` follows to end a wait. A `session.end` of reason `other` is a real end: a /tui
+restart comes back as a resume of the same session. For those it reports, the host drops the command hooks' payloads, `transcript-parser.ts`, `subagent-watcher.ts` and `permission-detection.ts` stop
 inferring, and the transcript only fills in the context's breakdown. A session without the mod
 keeps working on hooks and transcripts alone.
 
@@ -115,6 +120,14 @@ changes.
   The mod sends it as `BackgroundTasks`, a workflow's task with its run, and the host passes it on
   as a `background_tasks` event. Only the mod, as only the mod sends a workflow's status, which
   ends it.
+- **What the session waits on you for** (mod only): the engine's `session.state` (busy, waiting
+  and on what, idle), heard through a `session.*` glob, as an engine that doesn't know the event
+  refuses a module that names it. The time horizon counts a `permission prompt` as permission and
+  any other wait (a question, a dialog) as yours, ahead of everything else; busy again ends a
+  permission wait.
+- **An interrupted turn**: the `Interrupt` hook says who stopped it and why. The mod hears it
+  through `classic.*`; `pnpm run setup` doesn't add it, as older versions don't know it. It
+  ends the turn in the time horizon, and marks the main agent.
 - **The time horizon between turns** (`time-horizon.ts`) counts as work what you wait on: a
   background subagent until it returns, a workflow from the Stop list until its run's status ends
   it,
@@ -140,6 +153,17 @@ runs it with one `REPL` call, and the script calls the tools.
   tool, since a script runs one tool many times at once. It draws the script as a "Code" card with
   its call count, and the script's calls out of that card (`code-mode.ts`, `resolveEdgeSource`).
   Between those calls the agent stays in the script, and so does its timeline block.
+- **The async lane**: a REPL call can answer with a receipt (`asyncDispatched`, an `evalId`)
+  while its script runs on. The mod keeps the script running in its agent's loop, and sends the
+  receipt as a call gone to the background as task `eval-N`. Its settle arrives in a `Poll`
+  result (or a message) as `<event kind="repl-eval" eval="N" status="settled">`; only an event
+  whose nonce the delivery's first line names is read, any other is quoted text, and a text
+  without that line (a pasted transcript) delivers none. A script whose settle hasn't come 11
+  minutes on (the engine stops a script at 10) is ended as failed. The mod sends it
+  as `BackgroundToolEnd` with the script's id, and the canvas ends the card by it. The script's
+  calls fly out of its card without moving its agent, and the time horizon counts it as a tool at
+  work between turns, its calls starting no turn. A script a person stopped is an interrupt, one
+  stopped by a No a refusal.
 - **Without the mod** a script is one `REPL` call: what the transcript records of the calls inside
   it hasn't been read yet.
 
@@ -152,6 +176,15 @@ never ends one of the model's shell calls.
 
 ### Cost, context and names
 
+- **The prompt cache** with the mod: `session.measure`'s `promptCache`, sent as the time left
+  until it lapses (the clocks needn't agree), its lifetime, why it last missed and what a cold
+  start writes again. It stands over the one the time horizon works out from the requests' usage,
+  which still gives the model that reads it.
+- **Auto-compaction's threshold** with the mod: read again after each turn and on a window change,
+  as `/config`'s Auto-compact window row moves it mid-session.
+- **A subagent stopped or failed** (mod only): `turn.complete`'s reason, or, for a workflow's
+  agent, its status (`killed`, `failed`) where that comes first, as for one agent Claude stops
+  while the run goes on. The canvas shows it stopped or failed, not done, and the run's status stands.
 - **Fast mode's price**: a request whose usage says `speed: "fast"` is priced at twice its model's
   card (`model-pricing.ts`), its usage kept apart in the totals as a long prompt's is. The
   transcript records the speed; the mod API's `TurnUsage` doesn't declare it, so a mod-fed
@@ -187,6 +220,9 @@ path doesn't mask.
 - **An event an older engine doesn't know refuses the whole module** if the mod names it. The mod
   hears the classic hook events through one `classic.*` hook instead, and reads each by name inside
   it.
+- **A headless run waits for the mod's last events** where `$.session.waitUntil` exists: each
+  flush is registered with it, so `claude -p` and the SDK wait up to 30 s at exit. An engine
+  without it answers with a rejection; the mod stops trying after the first.
 - **`pnpm run setup` adds only hook events every supported version knows**: a settings file that
   names an unknown one, such as `PreSkillShellCommand`, opens a dialog at Claude Code's start.
 - **Where the code checks a version**, it names it in a constant (`APP_IDLE_COMPACTION_SINCE`,

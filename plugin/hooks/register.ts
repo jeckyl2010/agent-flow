@@ -1,4 +1,4 @@
-import type { EngineInterface, Register, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepServerToolUse } from 'claude-code'
+import type { EngineInterface, Register, SessionPromptCache, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepServerToolUse } from 'claude-code'
 
 /**
  * Sends this session's events to a running Agent Flow (VS Code extension, `pnpm run dev` or
@@ -23,6 +23,8 @@ type Target = { port: number; workspace: string }
 const STATUS_INTERVAL_MS = 1_000
 /** An agent's status that ends it: it is reported stopped */
 const ENDED = new Set(['completed', 'failed', 'killed'])
+/** Of those, the ones that say it was stopped or failed rather than ran to its end */
+const STOPPED_STATUSES = new Set(['failed', 'killed'])
 
 /** How long a discovery scan is trusted before the folder is read again */
 const DISCOVERY_TTL_MS = 5_000
@@ -180,13 +182,55 @@ const CODE_MODE_TOOL = CODE_MODE_TOOL_NAME as unknown as RegExp
 /** agent id ('' for the main loop) → the Code Mode scripts running in it, by tool_use_id, the
  *  latest last: a tool call made while one runs is the script's */
 const scripts = new Map<string, string[]>()
+/** Code Mode scripts whose REPL call answered with a receipt while the script ran on (the async
+ *  lane: `(dispatched #N)`), by their eval number: a Poll result or a message brings the settle */
+const asyncScripts = new Map<number, { toolUseId: string; agentId?: string; since?: number }>()
+/** A Code Mode script is stopped 10 minutes after it starts: one whose settle hasn't come by then
+ *  was lost (stopped, or its delivery missed), and is ended rather than left running */
+const LANE_MAX_MS = 11 * 60_000
+/** One event the async lane delivers, in a Poll result or a message: its attributes, then its body */
+const LANE_EVENT = /<event\b([^>]*)>([\s\S]*?)<\/event>/g
+/** A lane event's status that ends its script: settled, or stopped before it could */
+const LANE_ENDED = new Set(['settled', 'failed', 'aborted', 'cancelled', 'stopped', 'killed', 'error'])
+/** One `name="value"` attribute of a lane event */
+const LANE_ATTR = /\b([\w-]+)="([^"]*)"/g
+/** The first line of a delivery: the nonces of the events it really carries. An event-shaped text
+ *  without one of them is quoted, and is not read */
+const LANE_NONCES = /authentic event nonces for this delivery:\s*([^\n]*?)\s*(?:—|$)/m
+/** The session's state as the engine has it (2.1.333): heard through `session.*`, as an engine
+ *  that doesn't know the event refuses a module that names it */
+const SESSION_STATE_EVENT: string = 'session.state'
+/** Subagents ended by their status (stopped, failed) before their turn's end came, if it comes */
+const endedByStatus = new Set<string>()
+/** Whether auto-compaction's threshold is read again at the next measurement: it can change mid-
+ *  session (/config's Auto-compact window row, 2.1.334), so after each turn */
+let isThresholdStale = true
+/** Whether the engine has `$.session.waitUntil` (2.1.333), until a call says it hasn't */
+let canWaitUntil = true
+/** The bridge was turned off mid-session: it sends nothing more */
+let isUnloaded = false
+/** Workflow agents, by agentId: one Claude stops may end by its status alone (2.1.333) */
+const workflowAgents = new Set<string>()
 
 /** What /agent-flow reports */
 const stats = { sent: 0, failed: 0, dropped: 0, lastError: '' }
 
 export const register: Register = (on, options) => {
   isNotifying = options.notify !== false
+  // What the session is doing, by the engine's own record (2.1.333): busy, or waiting on the person
+  // and on what. Heard through a glob, as a name an older engine doesn't know refuses the whole
+  // module; the glob's other events go on as they came
+  on('session.*', ($, e, next) => {
+    if (next.event === SESSION_STATE_EVENT) {
+      const { status, waitingFor } = e as { status?: unknown; waitingFor?: unknown }
+      if (typeof status === 'string') {
+        send($, { hook_event_name: 'SessionState', status, ...(typeof waitingFor === 'string' ? { waiting_for: waitingFor } : {}) })
+      }
+    }
+    return next(e)
+  })
   on('session.start', async ($, e, next) => {
+    isUnloaded = false
     sessionId = await $.session.id()
     cwd = e.cwd
     realCwd = ''
@@ -218,6 +262,18 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
+    // The bridge turned off or uninstalled (2.1.333): the session goes on without it, and Agent
+    // Flow goes back to the hooks and the transcript. Not the session's end
+    if ((e.reason as string) === 'unload') {
+      // Sent now, while `$` still answers, and nothing after it: a timer of the module's that outlived
+      // it would mark the session as the mod's again
+      statusTimer?.cancel()
+      statusTimer = undefined
+      send($, { hook_event_name: 'BridgeUnload', session_id: e.sessionId })
+      isUnloaded = true
+      await flush($).catch(() => undefined)
+      return next(e)
+    }
     send($, { hook_event_name: 'SessionEnd', reason: e.reason, session_id: e.sessionId })
     sessionId = undefined // a /clear goes on under a new id, with no session.start
     agentTypes.clear()
@@ -227,6 +283,9 @@ export const register: Register = (on, options) => {
     backgroundMcp.clear()
     workflowTasks.clear()
     scripts.clear()
+    asyncScripts.clear()
+    endedByStatus.clear()
+    workflowAgents.clear()
     teammates.clear()
     statuses.clear()
     descriptions.clear()
@@ -234,6 +293,7 @@ export const register: Register = (on, options) => {
     statusTimer?.cancel()
     statusTimer = undefined
     measuredWindow = 0
+    isThresholdStale = true
     compactThreshold = undefined
     isAutoCompactOn = true
     isTurnRunning = false
@@ -259,14 +319,14 @@ export const register: Register = (on, options) => {
     const id = e.tool_use_id
     if (!id) return reportToolCall($, e, next)
     const key = e.agentId ?? ''
+    await endLostScripts($)
     const running = scripts.get(key) ?? []
     scripts.set(key, [...running, id])
     try {
       return await reportToolCall($, e, next)
     } finally {
-      const left = (scripts.get(key) ?? []).filter(other => other !== id)
-      if (left.length > 0) scripts.set(key, left)
-      else scripts.delete(key)
+      // A script on the async lane stays the agent's running script until its settle arrives
+      if (![...asyncScripts.values()].some(s => s.toolUseId === id)) endScript(key, id)
     }
   })
 
@@ -327,6 +387,12 @@ export const register: Register = (on, options) => {
           return run ? { ...task, run_id: run } : task
         }) })
       }
+    } else if (next.is('classic.Interrupt', e)) {
+      // An interrupt ended the main conversation's turn (2.1.335): who stopped it (you, another
+      // session or the system), why (a Stop, a denied permission, a rewind), and from where
+      send($, {
+        hook_event_name: 'Interrupt', source: e.source, reason: e.reason, ...(e.via ? { via: e.via } : {}),
+      })
     } else if (next.is('classic.PreSkillShellCommand', e)) {
       // A skill's or command's inline shell command, as it loads (2.1.332): no tool call runs it,
       // and nothing says when it ends, so it is sent as a call that has ended by the time it runs,
@@ -358,6 +424,8 @@ export const register: Register = (on, options) => {
   // when Claude is told so) paused
   on('prompt.submit', async ($, e, next) => {
     if (e.origin?.kind === 'task-notification' || e.text.includes('<task-notification>')) readTaskNotifications($, e.text)
+    // A Code Mode script's settle can reach the conversation as a message too, outside a Poll
+    if (asyncScripts.size > 0 && e.text.includes('<event')) readLaneEvents($, e.text)
     return next(e)
   })
 
@@ -371,6 +439,7 @@ export const register: Register = (on, options) => {
       agentTypes.set(spawned.agentId, e.subagentType)
       descriptions.set(spawned.agentId, e.description)
       if (e.isTeammate) teammates.add(spawned.agentId)
+      if (e.workflow) workflowAgents.add(spawned.agentId)
       const compactWindow = subagentCompactWindow(await agentCompactWindow($, e.subagentType))
       send($, {
         hook_event_name: 'SubagentStart',
@@ -402,6 +471,8 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     // A teammate's turn ends each time it answers; it ends when its status says so
     if (e.agentId && teammates.has(e.agentId)) return next(e)
+    // Ended by its status already: a workflow's agent stopped while the run goes on (2.1.333)
+    if (e.agentId && endedByStatus.delete(e.agentId)) return next(e)
     if (e.agentId) {
       // The report it handed back (filled in auto mode too since 2.1.290), cut as a block of output is
       send($, {
@@ -410,11 +481,10 @@ export const register: Register = (on, options) => {
         ...(e.answer.trim() ? { answer: e.answer.slice(0, OUTPUT_MAX) } : {}),
       })
       if (e.reason === 'error') notify($, `A subagent failed: ${descriptions.get(e.agentId) || agentTypes.get(e.agentId) || e.agentId}`)
-      agentTypes.delete(e.agentId)
-      statuses.delete(e.agentId)
-      descriptions.delete(e.agentId)
+      forgetAgent(e.agentId)
     } else {
       isTurnRunning = false
+      isThresholdStale = true
       lastTurnEnd = await $.clock.now()
       send($, {
         hook_event_name: 'Stop', reason: e.reason, duration_ms: e.durationMs,
@@ -433,16 +503,27 @@ export const register: Register = (on, options) => {
   // window (where the UI would guess it from the model's family) and the rate-limit windows
   on('session.measure', async ($, e, next) => {
     const { context, rateLimits, changed } = e
-    if (changed.includes('context') && context.window !== measuredWindow) {
-      measuredWindow = context.window
-      // `summary` counts locally and sends nothing to the API
-      const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
-      compactThreshold = usage?.context.breakdown?.autoCompactThreshold
-      isAutoCompactOn = usage?.context.breakdown?.isAutoCompactEnabled !== false
-    }
-    // The `/config` row writes settings.json mid-session: read again after each turn
-    if (changed.includes('context')) await readIdleCompaction($)
-    if (changed.includes('context') || changed.includes('rateLimits')) {
+    // Read again where the window changed (a /model switch), and after each turn: /config's
+    // Auto-compact window row moves the threshold mid-session (2.1.334)
+    const isContext = changed.includes('context')
+    if (isContext || changed.includes('rateLimits') || changed.includes('promptCache')) {
+      const isThresholdRead = isContext && (context.window !== measuredWindow || isThresholdStale)
+      if (isThresholdRead) {
+        measuredWindow = context.window
+        isThresholdStale = false
+      }
+      // Independent reads, at once: the threshold (`summary` counts locally and sends nothing to the
+      // API), the idle-compaction settings the `/config` rows write mid-session, and the prompt
+      // cache as the engine keeps it (2.1.333), which each request moves
+      const [usage, , cache] = await Promise.all([
+        isThresholdRead ? $.session.usage({ breakdown: 'summary' }).catch(() => undefined) : undefined,
+        isContext ? readIdleCompaction($) : undefined,
+        e.promptCache ? promptCacheFields($, e.promptCache) : undefined,
+      ])
+      if (isThresholdRead) {
+        compactThreshold = usage?.context.breakdown?.autoCompactThreshold
+        isAutoCompactOn = usage?.context.breakdown?.isAutoCompactEnabled !== false
+      }
       send($, {
         hook_event_name: 'SessionMeasure',
         context_window: context.window,
@@ -452,6 +533,7 @@ export const register: Register = (on, options) => {
         ...(isAutoCompactOn && !isCompactDisabled ? {} : { auto_compact: false }),
         ...(isIdleCompactionOn ? {} : { idle_compaction: false }),
         rate_limits: rateLimits,
+        ...(cache ? { prompt_cache: cache } : {}),
       })
     }
     if (changed.includes('rateLimits')) notifyRateLimits($, rateLimits)
@@ -639,7 +721,15 @@ async function reportToolCall(
     // reaches this hook as a deny, or as the errored result a refused call gives the model
     const isAskUnshown = !!tool_use_id && asks.has(tool_use_id) && !shownAsks.has(tool_use_id)
     const isUnasked = isAskUnshown && (ran.deny !== undefined || (ran.isError === true && REFUSAL.test(ran.text ?? '')))
-    if (ran.deny !== undefined || isUnasked) {
+    // A script stopped by a person's Esc or Stop, or by a No at one of its prompts, or cancelled
+    // before it ran: an interrupt, or a refusal, not a failure
+    const stop = isScript ? scriptStop(ran.result) : undefined
+    if (stop) {
+      send($, {
+        hook_event_name: 'PostToolUseFailure', ...ended, error: ran.text ?? '',
+        ...(stop === 'refusal' ? { blocked: true } : { is_interrupt: true }),
+      })
+    } else if (ran.deny !== undefined || isUnasked) {
       // Refused before it ran (a deny rule, auto mode, a hook, a dialog's No): it did nothing
       send($, {
         hook_event_name: 'PostToolUseFailure', ...ended, error: ran.deny ?? ran.text ?? '', blocked: true,
@@ -652,11 +742,20 @@ async function reportToolCall(
       const moved = tool.startsWith('mcp__') && tool_use_id ? MCP_BACKGROUND.exec(text) : null
       if (moved && tool_use_id) backgroundMcp.set(tool_use_id, { tool, taskId: moved[1], agentId })
       if (tool === 'Workflow') rememberWorkflow(ran.result, tool_use_id)
+      // A script's receipt on the async lane: it runs on as task `eval-N` until its settle
+      const receipt = isScript ? scriptReceipt(ran.result) : undefined
+      if (receipt !== undefined && tool_use_id) {
+        const since = await clockNow($)
+        asyncScripts.set(receipt, { toolUseId: tool_use_id, ...(agentId ? { agentId } : {}), ...(since !== undefined ? { since } : {}) })
+      }
       send($, {
         hook_event_name: 'PostToolUse', ...ended, tool_response: text,
         ...(moved ? { background: true, task_id: moved[1] } : {}),
-        ...(isScript ? scriptTools(ran.result) : {}),
+        ...(receipt !== undefined ? { background: true, task_id: evalTask(receipt) } : {}),
+        ...(isScript && receipt === undefined ? scriptTools(ran.result) : {}),
       })
+      // What a Poll delivers: the settles of scripts that ran on
+      if ((tool as string) === POLL_TOOL_NAME && asyncScripts.size > 0) readLaneEvents($, text)
     }
     return ran
   } catch (error) {
@@ -687,6 +786,80 @@ function scriptTools(result: unknown): { tools_used?: string[] } {
   return Array.isArray(used) ? { tools_used: used.filter((t): t is string => typeof t === 'string') } : {}
 }
 
+/** The tool that delivers what the async lane has for the model: script settles, late output */
+const POLL_TOOL_NAME = 'Poll'
+
+/** The task a script on the async lane runs as, by its eval number */
+const evalTask = (evalId: number) => `eval-${evalId}`
+
+/** The eval number of a REPL call that answered with a receipt while its script runs on (the
+ *  async lane), or undefined for a script that ended, or was cancelled, inside the call */
+function scriptReceipt(result: unknown): number | undefined {
+  if (!result || typeof result !== 'object') return undefined
+  const r = result as { asyncDispatched?: unknown; evalId?: unknown; neverRan?: unknown; late?: unknown }
+  return r.asyncDispatched === true && r.neverRan === undefined && r.late !== true && typeof r.evalId === 'number'
+    ? r.evalId : undefined
+}
+
+/** How a script was stopped, where it was: `user` (Esc, a Stop), `refusal` (a No at one of its
+ *  prompts), or `user` too where it was cancelled before it ran */
+function scriptStop(result: unknown): 'user' | 'refusal' | undefined {
+  if (!result || typeof result !== 'object') return undefined
+  const { stoppedBy, neverRan } = result as { stoppedBy?: unknown; neverRan?: unknown }
+  if (stoppedBy === 'refusal') return 'refusal'
+  return stoppedBy === 'user' || neverRan !== undefined ? 'user' : undefined
+}
+
+/** A script no longer running in its agent's loop */
+function endScript(key: string, id: string): void {
+  const left = (scripts.get(key) ?? []).filter(other => other !== id)
+  if (left.length > 0) scripts.set(key, left)
+  else scripts.delete(key)
+}
+
+/**
+ * Sends the end of each script on the async lane whose settle `text` delivers (a Poll result, or a
+ * message): `<event kind="repl-eval" eval="N" status="settled">` with its `<result>` or `<error>`.
+ * Only an event whose nonce the delivery's first line names is read: any other is quoted text, and
+ * a text without that line (a pasted transcript) delivers none
+ */
+function readLaneEvents($: EngineInterface, text: string): void {
+  // A delivery names its events' nonces on its first line: a text without that line delivers none
+  const nonces = LANE_NONCES.exec(text)?.[1]?.split(/[\s,]+/).filter(Boolean)
+  if (!nonces?.length) return
+  const settled: { evalId: number; error?: string; result?: string }[] = []
+  for (const [, attrs, body] of text.matchAll(LANE_EVENT)) {
+    const attr = Object.fromEntries(Array.from(attrs!.matchAll(LANE_ATTR), ([, k, v]) => [k!, v!]))
+    const evalId = Number(attr.eval)
+    if (!asyncScripts.has(evalId) || attr.kind !== 'repl-eval' || !LANE_ENDED.has(attr.status ?? '')) continue
+    if (!nonces.includes(attr.nonce ?? '')) continue
+    const error = xmlTag(body!, 'error')
+    settled.push({ evalId, ...(error !== undefined ? { error } : { result: xmlTag(body!, 'result') ?? '' }) })
+  }
+  for (const { evalId, error, result: value } of settled) {
+    const script = asyncScripts.get(evalId)!
+    asyncScripts.delete(evalId)
+    endScript(script.agentId ?? '', script.toolUseId)
+    send($, {
+      hook_event_name: 'BackgroundToolEnd', tool_name: CODE_MODE_TOOL_NAME, tool_use_id: script.toolUseId,
+      task_id: evalTask(evalId), status: error !== undefined ? 'failed' : 'completed',
+      tool_response: (error ?? value ?? '').slice(0, OUTPUT_MAX), ...agentFields(script.agentId),
+    })
+  }
+}
+
+/** The prompt cache as a measurement gives it, for the wire, in seconds: when it lapses as the
+ *  time left, as the two clocks needn't agree */
+async function promptCacheFields($: EngineInterface, cache: SessionPromptCache): Promise<Record<string, unknown>> {
+  const now = cache.expiresAt !== undefined ? await clockNow($) : undefined
+  return {
+    is_warm: cache.isWarm, ttl_s: cache.ttl === '1h' ? 3600 : 300,
+    ...(cache.expiresAt !== undefined && now !== undefined ? { expires_in_s: Math.max(0, cache.expiresAt - now) / 1000 } : {}),
+    ...(cache.lastMissCauses?.length ? { last_miss_causes: [...cache.lastMissCauses] } : {}),
+    ...(cache.recacheTokens !== undefined ? { recache_tokens: cache.recacheTokens } : {}),
+  }
+}
+
 /** The run a Workflow call started, by the task it runs as */
 function rememberWorkflow(result: unknown, toolUseId: string | undefined): void {
   if (!result || typeof result !== 'object') return
@@ -700,7 +873,7 @@ function rememberWorkflow(result: unknown, toolUseId: string | undefined): void 
  *  workflow run's status */
 function readTaskNotifications($: EngineInterface, text: string): void {
   for (const [, body] of text.matchAll(TASK_NOTIFICATION)) {
-    const tag = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body!)?.[1]?.trim()
+    const tag = (name: string) => xmlTag(body!, name)
     const taskId = tag('task-id')
     const toolUseId = tag('tool-use-id')
     const summary = tag('summary')?.slice(0, OUTPUT_MAX)
@@ -748,6 +921,9 @@ async function readStatuses($: EngineInterface): Promise<void> {
     statuses.set(a.id, a.status)
     send($, { hook_event_name: 'AgentStatus', ...agentFields(a.id), status: a.status })
     if (ENDED.has(a.status) && teammates.has(a.id)) endTeammate($, a.id, a.status)
+    // A subagent stopped or failed by its status, such as one agent of a workflow Claude stopped
+    // while the run goes on (2.1.333): ended now, as its turn's end may not come
+    else if (STOPPED_STATUSES.has(a.status) && workflowAgents.has(a.id)) endStoppedAgent($, a.id, a.status)
   }
   // A teammate gone from the list has ended too
   for (const id of teammates) if (!listed.has(id)) endTeammate($, id, 'completed')
@@ -757,11 +933,55 @@ async function readStatuses($: EngineInterface): Promise<void> {
   }
 }
 
+function endStoppedAgent($: EngineInterface, agentId: string, status: string): void {
+  endedByStatus.add(agentId)
+  send($, { hook_event_name: 'SubagentStop', ...agentFields(agentId), reason: status === 'failed' ? 'error' : 'aborted' })
+  if (status === 'failed') notify($, `A subagent failed: ${descriptions.get(agentId) || agentTypes.get(agentId) || agentId}`)
+  forgetAgent(agentId)
+}
+
 function endTeammate($: EngineInterface, agentId: string, reason: string): void {
   send($, { hook_event_name: 'SubagentStop', ...agentFields(agentId), reason })
   teammates.delete(agentId)
+  forgetAgent(agentId)
+}
+
+/** Ends each async-lane script older than the engine lets a script run: its settle was lost */
+async function endLostScripts($: EngineInterface): Promise<void> {
+  if (asyncScripts.size === 0) return
+  const now = await clockNow($)
+  if (now === undefined) return
+  for (const [evalId, script] of asyncScripts) {
+    if (script.since === undefined || now - script.since < LANE_MAX_MS) continue
+    asyncScripts.delete(evalId)
+    endScript(script.agentId ?? '', script.toolUseId)
+    send($, {
+      hook_event_name: 'BackgroundToolEnd', tool_name: CODE_MODE_TOOL_NAME, tool_use_id: script.toolUseId,
+      task_id: evalTask(evalId), status: 'failed', tool_response: 'Its end was not seen', ...agentFields(script.agentId),
+    })
+  }
+}
+
+/** The engine's clock, or undefined where it doesn't answer */
+async function clockNow($: EngineInterface): Promise<number | undefined> {
+  try {
+    return await $.clock.now()
+  } catch {
+    return undefined
+  }
+}
+
+/** What the bridge kept of an agent that has ended */
+function forgetAgent(agentId: string): void {
+  workflowAgents.delete(agentId)
   agentTypes.delete(agentId)
   statuses.delete(agentId)
+  descriptions.delete(agentId)
+}
+
+/** The trimmed text of the first `<name>…</name>` in a body, or undefined */
+function xmlTag(body: string, name: string): string | undefined {
+  return new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body)?.[1]?.trim()
 }
 
 /**
@@ -844,6 +1064,7 @@ function agentFields(agentId: string | undefined): Record<string, string> {
 
 /** Queues a payload; the queue is sent after the hook's dispatch, so no tool waits on the network. */
 function send($: EngineInterface, fields: Payload): void {
+  if (isUnloaded) return
   // Stamped now: a payload queued before a /clear belongs to the session that ended
   queue.push(sessionId ? { session_id: sessionId, ...fields } : fields)
   if (queue.length > QUEUE_MAX) queue = queue.slice(-QUEUE_MAX)
@@ -853,7 +1074,19 @@ function send($: EngineInterface, fields: Payload): void {
 function scheduleFlush($: EngineInterface): void {
   if (isFlushScheduled) return
   isFlushScheduled = true
-  $.clock.after(0, () => { void flush($) })
+  const sent = new Promise<void>(resolve => {
+    $.clock.after(0, () => { void flush($).finally(resolve) })
+  })
+  // A headless run (`claude -p`, the SDK) waits up to 30 s at its exit for what is still queued
+  // (2.1.333), where it would otherwise end before the last turn's events went out
+  if (!canWaitUntil) return
+  const lacksIt = () => { canWaitUntil = false } // an engine before 2.1.333: not tried again
+  try {
+    const answer = $.session.waitUntil(sent, { label: 'agent-flow' }) as unknown
+    if (answer instanceof Promise) answer.catch(lacksIt)
+  } catch {
+    lacksIt()
+  }
 }
 
 async function flush($: EngineInterface): Promise<void> {
