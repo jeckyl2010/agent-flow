@@ -17,7 +17,11 @@ import { glowSpecs } from '../canvas/render-cache'
 /** The painter's own fills, for draw code that runs on canvas too: present only on GlContext2D */
 export interface StripFill { fillStrip(): void }
 export interface StripPoints { fillStripPoints(xy: ArrayLike<number>, n: number, color: string): void }
-export interface HexGridFill { hexOutlines(centers: ArrayLike<number>, alphas: ArrayLike<number>, count: number, radius: number, width: number, color: string): void }
+/** The view's background as the painter's instanced layers (see gl/layers.ts) */
+export interface BackgroundLayers {
+  hexGridLayer(transform: { x: number; y: number; scale: number }, width: number, height: number, time: number, color: string): void
+  dotsLayer(dots: ArrayLike<number>, count: number, color: string): void
+}
 
 class GlGradient {
   stops: Array<[number, string]> = []
@@ -380,40 +384,18 @@ export class GlContext2D {
   private stripBuf = new Float64Array(0)
 
   /**
-   * Hexagons' outlines, as stroking each one's path would draw them, with no path built: centers in
-   * the drawing's units, under the transform (which only moves and zooms the grid). Not part of
-   * canvas: callers check for it (HexGridFill)
+   * The view's hex grid, as the painter's instanced layer: the same hexagons drawHexGrid strokes, a
+   * pulse in the shader. In the canvas's pixels, as the view's background is drawn. Not part of
+   * canvas: callers check for it (BackgroundLayers)
    */
-  hexOutlines(centers: ArrayLike<number>, alphas: ArrayLike<number>, count: number, radius: number, width: number, color: string) {
-    const s = this.st
-    if (s.b !== 0 || s.c !== 0 || Math.abs(s.a - s.d) > 1e-9) {
-      // Turned or stretched: as paths
-      for (let h = 0; h < count; h++) {
-        this.beginPath()
-        for (let k = 0; k < 6; k++) {
-          const t = (Math.PI / 3) * k - Math.PI / 2
-          const x = centers[2 * h] + radius * Math.cos(t), y = centers[2 * h + 1] + radius * Math.sin(t)
-          if (k === 0) this.moveTo(x, y); else this.lineTo(x, y)
-        }
-        this.closePath()
-        const alpha = this.st.alpha
-        this.st.alpha = alpha * alphas[h]
-        this.strokeStyle = color; this.lineWidth = width
-        this.stroke()
-        this.st.alpha = alpha
-      }
-      return
-    }
-    const n = count * 2
-    if (this.hexBuf.length < n) this.hexBuf = new Float64Array(n * 2)
-    const buf = this.hexBuf
-    for (let i = 0; i < n; i += 2) { buf[i] = s.a * centers[i] + s.e; buf[i + 1] = s.d * centers[i + 1] + s.f }
-    const alphaBuf = this.hexAlpha.length >= count ? this.hexAlpha : (this.hexAlpha = new Float64Array(count * 2))
-    for (let h = 0; h < count; h++) alphaBuf[h] = alphas[h] * s.alpha
-    this.p.hexOutlines(buf, alphaBuf, count, radius * s.a, width * s.a, color)
+  hexGridLayer(transform: { x: number; y: number; scale: number }, width: number, height: number, time: number, color: string) {
+    this.p.hexGrid(transform, width, height, time, color)
   }
-  private hexBuf = new Float64Array(0)
-  private hexAlpha = new Float64Array(0)
+
+  /** Discs as the painter's instanced layer: x, y, radius, alpha each, in the canvas's pixels */
+  dotsLayer(dots: ArrayLike<number>, count: number, color: string) {
+    this.p.dots(dots, count, color)
+  }
 
   fillRect(x: number, y: number, w: number, h: number) {
     const { subs, closedSubs, cur, circle, onlyCircle } = this

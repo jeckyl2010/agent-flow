@@ -1,7 +1,7 @@
 import { DepthParticle } from '@/lib/agent-types'
 import { COLORS } from '@/lib/colors'
 import { alphaHex } from '@/lib/utils'
-import type { HexGridFill } from './gl/context2d'
+import type { BackgroundLayers } from './gl/context2d'
 
 const NUM_PARTICLES = 80
 const HEX_GRID_SIZE = 60
@@ -62,6 +62,24 @@ export function drawBackground(
     ctx.fillRect(0, 0, width, height)
   }
 
+  // On the GPU, the dots and the grid are instanced layers: no path, no color string, no call each
+  const gpu = ctx as unknown as Partial<BackgroundLayers>
+  if (gpu.dotsLayer && gpu.hexGridLayer) {
+    if (dotData.length < particles.length * 4) dotData = new Float64Array(particles.length * 4)
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i]
+      const parallaxFactor = 0.3 + p.depth * 0.7
+      dotData[4 * i] = p.x + transform.x * parallaxFactor * 0.1
+      dotData[4 * i + 1] = p.y + transform.y * parallaxFactor * 0.1
+      dotData[4 * i + 2] = p.size * (0.5 + p.depth * 0.5)
+      // The alpha as the 2D path writes it, in 255ths (alphaHex)
+      dotData[4 * i + 3] = Math.floor(p.brightness * (0.5 + p.depth * 0.5) * 255) / 255
+    }
+    gpu.dotsLayer(dotData, particles.length, COLORS.holoBase)
+    if (showHexGrid) gpu.hexGridLayer(transform, width, height, time, COLORS.hexGrid)
+    return
+  }
+
   // Depth particles (parallax)
   for (const p of particles) {
     const parallaxFactor = 0.3 + p.depth * 0.7
@@ -110,26 +128,6 @@ function drawHexGrid(
   ctx.strokeStyle = COLORS.hexGrid
   ctx.lineWidth = 0.5
 
-  // On the GPU, the painter strokes them all at once, with no paths built: the same outlines, each
-  // at its alpha (they never overlap, so the order the buckets drew them in doesn't show)
-  const gpu = ctx as unknown as Partial<HexGridFill>
-  if (gpu.hexOutlines) {
-    const cols = Math.ceil((endX - startX) / (size * 1.5)) + 1, rows = Math.ceil((endY - startY) / hexHeight) + 1
-    if (hexAlphas.length < cols * rows) { hexCenters = new Float64Array(cols * rows * 2); hexAlphas = new Float64Array(cols * rows) }
-    let h = 0
-    for (let x = startX; x < endX; x += size * 1.5) {
-      const offsetY = ((x - startX) / (size * 1.5)) % 2 === 0 ? 0 : hexHeight / 2
-      for (let y = startY; y < endY; y += hexHeight) {
-        const cy = y + offsetY
-        const pulse = Math.sin(time * 0.5 + Math.sqrt(x * x + cy * cy) * 0.005) * 0.3 + 0.7
-        hexCenters[2 * h] = x; hexCenters[2 * h + 1] = cy; hexAlphas[h++] = Math.round(0.15 * pulse * 40) / 40
-      }
-    }
-    gpu.hexOutlines(hexCenters, hexAlphas, h, r, 0.5, COLORS.hexGrid)
-    ctx.restore()
-    return
-  }
-
   // Quantize alpha into buckets to batch hexagons into fewer draw calls
   const buckets = new Map<number, Array<[number, number]>>()
   const timeSin = time * 0.5
@@ -168,5 +166,5 @@ function drawHexGrid(
 }
 
 
-/** The grid's hexagons for the GPU, reused from frame to frame */
-let hexCenters = new Float64Array(0), hexAlphas = new Float64Array(0)
+/** The depth particles for the GPU's dot layer, reused from frame to frame */
+let dotData = new Float64Array(0)

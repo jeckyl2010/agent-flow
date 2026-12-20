@@ -13,6 +13,7 @@
  */
 import { VERTEX as FULLSCREEN, blurShader } from '../gl-bloom'
 import { benchProbe } from '@/lib/bench-probe'
+import { BackdropLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
 
 const VERTEX = `#version 300 es
 uniform vec2 res;
@@ -94,14 +95,6 @@ void main() {
       cover = abs(d) > hw + px ? 0.0 : clamp((hw - abs(d)) * dpr + 0.5, 0.0, 1.0);
     }
   }
-  else if (vMode == 5) {
-    // The view's backdrop, as its CSS draws it: an ellipse, shape.xy across it, 1 at its edge
-    float t = length(vShape.xy);
-    vec3 c = t < 0.45 ? mix(vec3(0.0706, 0.0471, 0.0941), vec3(0.0275, 0.0275, 0.102), t / 0.45)
-           : mix(vec3(0.0275, 0.0275, 0.102), vec3(0.0196, 0.0196, 0.0627), clamp((t - 0.45) / 0.35, 0.0, 1.0));
-    outColor = vec4(c, 1.0);
-    return;
-  }
   outColor = vColor * cover;
 }`
 
@@ -110,7 +103,7 @@ const len2 = (x: number, y: number) => Math.sqrt(x * x + y * y)
 
 /** Floats a vertex: x, y; r, g, b, a premultiplied; shape x, y, z, mode */
 const STRIDE = 10
-const FLAT = 0, LINE = 1, DISC = 2, GLOW = 3, TEXT = 4, BACKDROP = 5, SOFT = 6, IMAGE = 7, RADIAL = 9, RRFILL = 10, RRSTROKE = 11
+const FLAT = 0, LINE = 1, DISC = 2, GLOW = 3, TEXT = 4, SOFT = 6, IMAGE = 7, RADIAL = 9, RRFILL = 10, RRSTROKE = 11
 
 export type RGBA = readonly [number, number, number, number]
 const parsed = new Map<string, RGBA>()
@@ -146,10 +139,6 @@ function parseColor(color: string): RGBA {
 }
 
 const ATLAS_W = 2048, ATLAS_H = 2048
-/** A hexagon's corners, pointed at the top, as drawHexGrid places them; and the miter at each */
-const HEX_COS = Array.from({ length: 6 }, (_, i) => Math.cos((Math.PI / 3) * i - Math.PI / 2))
-const HEX_SIN = Array.from({ length: 6 }, (_, i) => Math.sin((Math.PI / 3) * i - Math.PI / 2))
-const HEX_MITER = 1 / Math.cos(Math.PI / 6)
 /** The ramp texture: a row for each radial gradient's stops, 256 steps from r0 to r1 */
 const RAMP_W = 256, RAMP_H = 256
 
@@ -222,6 +211,16 @@ export class Painter {
   private scratch = document.createElement('canvas')
   private scratchCtx = this.scratch.getContext('2d')!
   private atlasDpr = 0
+  /**
+   * The frame's instanced layers, each where it falls among the triangles (the index count when it
+   * was drawn): the frame is drawn in runs, triangles and layers in turn, in the order they were drawn
+   */
+  private marks: Array<{ at: number; layer: Layer }> = []
+  private hexLayer = new HexGridLayer()
+  private backdropLayer = new BackdropLayer()
+  /** Dot layers, reused from frame to frame in the order they're asked for */
+  private dotLayers: DotsLayer[] = []
+  private dotsUsed = 0
   /** Under ?bench: the keys of this frame's new pictures */
   private newKeys: string[] = []
   /**
@@ -251,7 +250,7 @@ export class Painter {
     const counts = new Map<string, number>()
     ;(window as unknown as { __afVerts: () => object }).__afVerts = () => Object.fromEntries([...counts].toSorted((a, b) => b[1] - a[1]))
     const self = this as unknown as Record<string, (...a: unknown[]) => unknown>
-    for (const name of ['disc', 'glow', 'radial', 'polygon', 'stroke', 'image', 'backdrop', 'hexOutlines', 'roundRectFill', 'roundRectStroke']) {
+    for (const name of ['disc', 'glow', 'radial', 'polygon', 'stroke', 'image', 'backdrop', 'roundRectFill', 'roundRectStroke']) {
       const f = self[name].bind(this)
       self[name] = (...a: unknown[]) => {
         const before = this.nv; const r = f(...a)
@@ -294,6 +293,7 @@ export class Painter {
     gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.enableVertexAttribArray(2)
     // Made again on this context when it's needed
     this.bloomProgs = null; this.bloomTargets = []
+    this.hexLayer.lost(); this.backdropLayer.lost(); for (const l of this.dotLayers) l.lost()
     this.ring = Array.from({ length: 3 }, () => ({ vbo: gl.createBuffer(), ibo: gl.createBuffer(), vCap: 0, iCap: 0 }))
 
     this.atlasTex = gl.createTexture()
@@ -351,8 +351,12 @@ export class Painter {
       const last = pending[j - 1]
       let h = 0
       for (let k = i; k < j; k++) h = Math.max(h, pending[k].h)
-      // Resizing clears it; the gaps between pictures stay empty, as they are in the atlas
-      this.scratch.width = last.x + last.w - x0; this.scratch.height = h
+      // Only ever grown (resizing reallocates it); the part drawn is cleared first, and the gaps
+      // between pictures stay empty, as they are in the atlas
+      const w = last.x + last.w - x0
+      if (this.scratch.width < w || this.scratch.height < h) {
+        this.scratch.width = Math.max(this.scratch.width, w); this.scratch.height = Math.max(this.scratch.height, h)
+      } else g.clearRect(0, 0, w, h)
       for (let k = i; k < j; k++) {
         const p = pending[k]
         g.save()
@@ -361,7 +365,8 @@ export class Painter {
         p.draw(g)
         g.restore()
       }
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y, gl.RGBA, gl.UNSIGNED_BYTE, this.scratch)
+      // Just the part drawn: its top left corner, w by h
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, this.scratch)
       i = j
     }
   }
@@ -398,6 +403,7 @@ export class Painter {
     // Gradients that change (a color fading) fill the ramp over time: start it again between frames
     if (this.rampNext > RAMP_H * 0.85) { this.rampRows.clear(); this.rampNext = 0 }
     this.nv = 0; this.ni = 0
+    this.marks = []; this.dotsUsed = 0
     this.resW = width; this.resH = height
     this.frameU[3] = dpr
   }
@@ -413,7 +419,7 @@ export class Painter {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.bindVertexArray(this.vao)
     gl.viewport(0, 0, this.canvas.width, this.canvas.height)
-    if (this.ni === 0) {
+    if (this.ni === 0 && this.marks.length === 0) {
       gl.clearColor(0, 0, 0, 1)
       gl.clear(gl.COLOR_BUFFER_BIT)
       return
@@ -439,8 +445,40 @@ export class Painter {
     // The bloom's light first: the scene drawn again, small, then blurred
     if (bloom > 0) this.bloom(gl)
     // The scene's first draw covers the canvas: nothing to clear
-    gl.drawElements(gl.TRIANGLES, this.ni, gl.UNSIGNED_INT, 0)
+    this.drawScene(gl, this.dpr)
     if (bloom > 0) this.bloomAdd(gl, bloom)
+  }
+
+  /** The frame's runs in order: triangles from the stream, and the instanced layers between them */
+  private drawScene(gl: WebGL2RenderingContext, dpr: number) {
+    let from = 0
+    const view = { resW: this.resW, resH: this.resH, dpr, frameDpr: this.dpr }
+    for (const { at, layer } of this.marks) {
+      if (at > from) gl.drawElements(gl.TRIANGLES, at - from, gl.UNSIGNED_INT, from * 4)
+      layer.draw(gl, view)
+      // The stream's own state again (its uniforms stay with its program)
+      gl.useProgram(this.program)
+      gl.bindVertexArray(this.vao)
+      from = at
+    }
+    if (this.ni > from) gl.drawElements(gl.TRIANGLES, this.ni - from, gl.UNSIGNED_INT, from * 4)
+  }
+
+  /** An instanced layer, drawn here in the frame's order */
+  layer(l: Layer) { this.marks.push({ at: this.ni, layer: l }) }
+
+  /** The view's hex grid as a layer: see HexGridLayer */
+  hexGrid(transform: { x: number; y: number; scale: number }, width: number, height: number, time: number, color: string) {
+    this.hexLayer.set(transform, width, height, time, color)
+    this.layer(this.hexLayer)
+  }
+
+  /** Filled circles as a layer, x, y, radius, alpha each, in the canvas's pixels: see DotsLayer */
+  dots(dots: ArrayLike<number>, count: number, color: string) {
+    if (count === 0) return
+    const l = this.dotLayers[this.dotsUsed++] ??= new DotsLayer()
+    l.set(dots, count, color)
+    this.layer(l)
   }
 
   // ── Bloom ─────────────────────────────────────────────────────────────────────
@@ -512,7 +550,7 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
     gl.bindFramebuffer(gl.FRAMEBUFFER, q1.fb)
     gl.viewport(0, 0, q1.w, q1.h)
     gl.uniform1f(this.uDpr, this.dpr / 4)
-    gl.drawElements(gl.TRIANGLES, this.ni, gl.UNSIGNED_INT, 0)
+    this.drawScene(gl, this.dpr / 4)
     gl.uniform1f(this.uDpr, this.dpr)
     // Blurred across, then down
     gl.disable(gl.BLEND)
@@ -587,42 +625,9 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
    * radii given in this canvas's pixels
    */
   backdrop(cx: number, cy: number, rx: number, ry: number) {
-    const w = this.resW, h = this.resH
-    this.reserve(4, 6)
-    const i = this.v(0, 0, 0, 0, 0, 1, false, -cx / rx, -cy / ry, 0, BACKDROP)
-    this.v(w, 0, 0, 0, 0, 1, false, (w - cx) / rx, -cy / ry, 0, BACKDROP)
-    this.v(w, h, 0, 0, 0, 1, false, (w - cx) / rx, (h - cy) / ry, 0, BACKDROP)
-    this.v(0, h, 0, 0, 0, 1, false, -cx / rx, (h - cy) / ry, 0, BACKDROP)
-    this.quad(i, i + 1, i + 2, i + 3)
-  }
-
-  /**
-   * Closed outlines of regular hexagons, pointed at the top, as stroke() strokes the path drawHexGrid
-   * makes for each: the same strip, mitred, its corners' offsets known ahead (each corner's normal
-   * points out from the middle, the miter 1 / cos 30°), so no path is built. `centers` x, y pairs and
-   * each one's alpha, in the canvas's pixels; `radius` and `width` too
-   */
-  hexOutlines(centers: ArrayLike<number>, alphas: ArrayLike<number>, count: number, radius: number, width: number, color: string) {
-    const [r, g, b, ca] = rgba(color)
-    let hw = width / 2, dim = 1
-    const min = 0.5 / this.dpr
-    if (hw < min) { dim = hw / min; hw = min }
-    const e = hw + 1 / this.dpr, out = e * HEX_MITER
-    this.reserve(count * 14, count * 36)
-    for (let h = 0; h < count; h++) {
-      const a = ca * alphas[h] * dim
-      if (a <= 0.001) continue
-      const cx = centers[2 * h], cy = centers[2 * h + 1]
-      let base = -1
-      for (let k = 0; k <= 6; k++) {
-        const c = HEX_COS[k % 6], s = HEX_SIN[k % 6]
-        const px = cx + radius * c, py = cy + radius * s
-        const i = this.v(px + c * out, py + s * out, r, g, b, a, false, e, hw, 0, LINE)
-        this.v(px - c * out, py - s * out, r, g, b, a, false, -e, hw, 0, LINE)
-        if (base >= 0) this.quad(base, i, i + 1, base + 1)
-        base = i
-      }
-    }
+    // A layer of its own: it covers every pixel, and the triangles' larger shader would cost each
+    this.backdropLayer.set(cx, cy, rx, ry)
+    this.layer(this.backdropLayer)
   }
 
   // ── Shapes ────────────────────────────────────────────────────────────────────

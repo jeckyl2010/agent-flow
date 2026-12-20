@@ -1,0 +1,314 @@
+/**
+ * Instanced layers: kinds of shape drawn as one instance each, by shaders of their own, between the
+ * painter's triangle runs in the frame's order (Painter.layer). An instance is a few numbers, where
+ * the triangle stream had a path's every vertex; what moves with time (a pulse) moves in the shader.
+ *
+ * Each layer is told its instances during the frame and draws them as the painter reaches it. The
+ * edge's antialiasing follows the painter's: a device pixel at the frame's own dpr (frameDpr), its
+ * ramp at the pass's (dpr: a quarter of it in the bloom's small pass).
+ */
+import { rgba } from './painter'
+
+/** What a layer draws with: the canvas's size in CSS pixels, the pass's dpr and the frame's */
+export interface LayerView { resW: number; resH: number; dpr: number; frameDpr: number }
+
+export interface Layer {
+  /** Draws its instances; the painter sets its own state back after */
+  draw(gl: WebGL2RenderingContext, view: LayerView): void
+  /** Its GL objects are gone with the context: made again when next drawn */
+  lost(): void
+}
+
+function program(gl: WebGL2RenderingContext, vs: string, fs: string, attribs: string[]): WebGLProgram {
+  const p = gl.createProgram()!
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const) {
+    const s = gl.createShader(type)!
+    gl.shaderSource(s, src); gl.compileShader(s)
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) ?? 'layer shader')
+    gl.attachShader(p, s)
+  }
+  attribs.forEach((name, i) => gl.bindAttribLocation(p, i, name))
+  gl.linkProgram(p)
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? 'layer link')
+  return p
+}
+
+/**
+ * A layer's GL side: its program, a quad's four corners (attribute 0) and a buffer of instances
+ * (attributes from 1, `sizes` floats each), sent up again only when they change
+ */
+class Instances {
+  private prog: WebGLProgram | null = null
+  private vao: WebGLVertexArrayObject | null = null
+  private buf: WebGLBuffer | null = null
+  private cap = 0
+  private uniforms = new Map<string, WebGLUniformLocation | null>()
+  data = new Float32Array(0)
+  count = 0
+  dirty = true
+
+  constructor(private vs: string, private fs: string, private sizes: number[], private names: string[], private quad = true) {}
+
+  /** Room for n instances; the data's start is kept */
+  reserve(n: number) {
+    const stride = this.sizes.reduce((a, b) => a + b, 0)
+    if (this.data.length < n * stride) { const next = new Float32Array(Math.max(n * stride, this.data.length * 2)); next.set(this.data); this.data = next }
+    return stride
+  }
+
+  use(gl: WebGL2RenderingContext): boolean {
+    if (!this.prog) {
+      this.prog = program(gl, this.vs, this.fs, ['corner', ...this.names])
+      this.vao = gl.createVertexArray()
+      gl.bindVertexArray(this.vao)
+      if (this.quad) {
+        const quad = gl.createBuffer()
+        gl.bindBuffer(gl.ARRAY_BUFFER, quad)
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
+        gl.enableVertexAttribArray(0)
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+      }
+      this.buf = gl.createBuffer()
+      this.cap = 0
+      this.dirty = true
+    }
+    if (this.count === 0) return false
+    gl.useProgram(this.prog)
+    gl.bindVertexArray(this.vao)
+    if (this.dirty) {
+      const stride = this.sizes.reduce((a, b) => a + b, 0)
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buf)
+      if (this.cap < this.count * stride) {
+        this.cap = this.data.length
+        gl.bufferData(gl.ARRAY_BUFFER, this.cap * 4, gl.DYNAMIC_DRAW)
+        let off = 0
+        this.sizes.forEach((size, i) => {
+          gl.enableVertexAttribArray(i + 1)
+          gl.vertexAttribPointer(i + 1, size, gl.FLOAT, false, stride * 4, off * 4)
+          gl.vertexAttribDivisor(i + 1, 1)
+          off += size
+        })
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data, 0, this.count * stride)
+      this.dirty = false
+    }
+    return true
+  }
+
+  u(gl: WebGL2RenderingContext, name: string) {
+    let l = this.uniforms.get(name)
+    if (l === undefined) { l = gl.getUniformLocation(this.prog!, name); this.uniforms.set(name, l) }
+    return l
+  }
+
+  lost() { this.prog = null; this.vao = null; this.buf = null; this.uniforms.clear() }
+}
+
+// ── The hex grid ──────────────────────────────────────────────────────────────────
+
+const HEX_VS = `#version 300 es
+uniform vec2 res;
+uniform vec3 cam;      // pan x, y, zoom
+uniform float frameDpr;
+uniform float phase;   // the pulse's: the view's time, halved
+in vec2 center;        // in the drawing's units
+out float vAcross;     // from the line's middle, CSS pixels
+flat out float vAlpha;
+flat out float vHalf;
+void main() {
+  // Half a 0.5 line, zoomed; thinner than a device pixel, a pixel wide and dimmed (as stroke does)
+  float hw = 0.25 * cam.z, least = 0.5 / frameDpr, dim = 1.0;
+  if (hw < least) { dim = hw / least; hw = least; }
+  vHalf = hw;
+  // Its alpha, pulsing out from the middle, in fortieths as the 2D grid batched it
+  vAlpha = floor(0.15 * (sin(phase + length(center) * 0.005) * 0.3 + 0.7) * 40.0 + 0.5) / 40.0 * dim;
+  // A closed strip round the outline, 7 corners (the first again) of 2: out and in, mitred, with a
+  // device pixel's fringe either side
+  int k = (gl_VertexID >> 1) % 6;
+  float side = (gl_VertexID & 1) == 0 ? 1.0 : -1.0;
+  float a = -1.5707963267948966 + float(k) * 1.0471975511965976;
+  vec2 dir = vec2(cos(a), sin(a));
+  float off = hw + 1.0 / frameDpr;
+  vAcross = side * off;
+  vec2 p = center * cam.z + cam.xy + dir * (24.0 * cam.z + side * off * 1.1547005383792515);
+  vec2 c = p / res * 2.0 - 1.0;
+  gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
+}`
+
+const HEX_FS = `#version 300 es
+precision highp float;
+uniform float dpr;
+uniform vec3 color;
+in float vAcross;
+flat in float vAlpha;
+flat in float vHalf;
+out vec4 outColor;
+void main() {
+  float cover = clamp((vHalf - abs(vAcross)) * dpr + 0.5, 0.0, 1.0);
+  outColor = vec4(color, 1.0) * cover * vAlpha;
+}`
+
+/**
+ * The view's hex grid: a hexagon an instance, its pulse worked out in the shader. The hexagons are
+ * found again only when the view pans, zooms or resizes
+ */
+export class HexGridLayer implements Layer {
+  private gpu = new Instances(HEX_VS, HEX_FS, [2], ['center'], false)
+  private cam = [0, 0, 1]
+  private phase = 0
+  private color: readonly [number, number, number] = [0, 0, 0]
+  private key = ''
+
+  /** This frame's grid: the 2D grid's hexagons (drawHexGrid's), at the view's pan and zoom */
+  set(transform: { x: number; y: number; scale: number }, width: number, height: number, time: number, color: string) {
+    this.cam = [transform.x, transform.y, transform.scale]
+    this.phase = (time * 0.5) % (Math.PI * 2)
+    const [r, g, b] = rgba(color)
+    this.color = [r, g, b]
+    const key = `${transform.x}|${transform.y}|${transform.scale}|${width}|${height}`
+    if (key === this.key) return
+    this.key = key
+    const size = 60, hexHeight = size * Math.sqrt(3)
+    const startX = Math.floor(-transform.x / transform.scale / (size * 1.5)) * (size * 1.5) - size * 3
+    const startY = Math.floor(-transform.y / transform.scale / hexHeight) * hexHeight - hexHeight * 2
+    const endX = startX + width / transform.scale + size * 6
+    const endY = startY + height / transform.scale + hexHeight * 4
+    const cols = Math.ceil((endX - startX) / (size * 1.5)) + 1, rows = Math.ceil((endY - startY) / hexHeight) + 1
+    this.gpu.reserve(cols * rows)
+    const d = this.gpu.data
+    let n = 0
+    for (let x = startX; x < endX; x += size * 1.5) {
+      const offsetY = ((x - startX) / (size * 1.5)) % 2 === 0 ? 0 : hexHeight / 2
+      for (let y = startY; y < endY; y += hexHeight) { d[2 * n] = x; d[2 * n + 1] = y + offsetY; n++ }
+    }
+    this.gpu.count = n
+    this.gpu.dirty = true
+  }
+
+  draw(gl: WebGL2RenderingContext, view: LayerView) {
+    if (!this.gpu.use(gl)) return
+    const u = (n: string) => this.gpu.u(gl, n)
+    gl.uniform2f(u('res'), view.resW, view.resH)
+    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
+    gl.uniform1f(u('frameDpr'), view.frameDpr)
+    gl.uniform1f(u('dpr'), view.dpr)
+    gl.uniform1f(u('phase'), this.phase)
+    gl.uniform3f(u('color'), this.color[0], this.color[1], this.color[2])
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 14, this.gpu.count)
+  }
+
+  lost() { this.gpu.lost() }
+}
+
+// ── Dots ──────────────────────────────────────────────────────────────────────────
+
+const DOT_VS = `#version 300 es
+uniform vec2 res;
+uniform float frameDpr;
+in vec2 corner;
+in vec4 dot;           // x, y in CSS pixels; radius; alpha
+out vec2 vLocal;
+flat out float vRadius;
+flat out float vAlpha;
+void main() {
+  // A dot smaller than a device pixel dims as its area does (as the painter's disc)
+  float r = dot.z, a = dot.w, least = 0.5 / frameDpr;
+  if (r < least) { a *= (r / least) * (r / least); r = least; }
+  vRadius = r;
+  vAlpha = a;
+  vLocal = corner * (r + 1.0 / frameDpr);
+  vec2 c = (dot.xy + vLocal) / res * 2.0 - 1.0;
+  gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
+}`
+
+const DOT_FS = `#version 300 es
+precision highp float;
+uniform float dpr;
+uniform vec3 color;
+in vec2 vLocal;
+flat in float vRadius;
+flat in float vAlpha;
+out vec4 outColor;
+void main() {
+  float cover = clamp((vRadius - length(vLocal)) * dpr + 0.5, 0.0, 1.0);
+  outColor = vec4(color, 1.0) * vAlpha * cover;
+}`
+
+/** Filled circles of one color, each its own size and alpha, in the canvas's pixels: the painter's discs */
+export class DotsLayer implements Layer {
+  private gpu = new Instances(DOT_VS, DOT_FS, [4], ['dot'])
+  private color: readonly [number, number, number] = [0, 0, 0]
+
+  /** This frame's dots: x, y, radius, alpha, four numbers each */
+  set(dots: ArrayLike<number>, count: number, color: string) {
+    const [r, g, b] = rgba(color)
+    this.color = [r, g, b]
+    this.gpu.reserve(count)
+    const d = this.gpu.data
+    for (let i = 0; i < count * 4; i++) d[i] = dots[i]
+    this.gpu.count = count
+    this.gpu.dirty = true
+  }
+
+  draw(gl: WebGL2RenderingContext, view: LayerView) {
+    if (!this.gpu.use(gl)) return
+    const u = (n: string) => this.gpu.u(gl, n)
+    gl.uniform2f(u('res'), view.resW, view.resH)
+    gl.uniform1f(u('frameDpr'), view.frameDpr)
+    gl.uniform1f(u('dpr'), view.dpr)
+    gl.uniform3f(u('color'), this.color[0], this.color[1], this.color[2])
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.gpu.count)
+  }
+
+  lost() { this.gpu.lost() }
+}
+
+// ── The backdrop ──────────────────────────────────────────────────────────────────
+
+const BACKDROP_VS = `#version 300 es
+void main() {
+  // One triangle over the whole view
+  vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}`
+
+const BACKDROP_FS = `#version 300 es
+precision highp float;
+uniform vec4 ellipse;  // center x, y and radii, CSS pixels
+uniform float dpr;
+uniform float resH;
+out vec4 outColor;
+void main() {
+  // The view's backdrop, as its CSS draws it: an ellipse, 1 at its edge
+  vec2 p = vec2(gl_FragCoord.x / dpr, resH - gl_FragCoord.y / dpr);
+  float t = length((p - ellipse.xy) / ellipse.zw);
+  vec3 c = t < 0.45 ? mix(vec3(0.0706, 0.0471, 0.0941), vec3(0.0275, 0.0275, 0.102), t / 0.45)
+         : mix(vec3(0.0275, 0.0275, 0.102), vec3(0.0196, 0.0196, 0.0627), clamp((t - 0.45) / 0.35, 0.0, 1.0));
+  outColor = vec4(c, 1.0);
+}`
+
+/** The view's backdrop: every pixel, by a shader of its own */
+export class BackdropLayer implements Layer {
+  private prog: WebGLProgram | null = null
+  private vao: WebGLVertexArrayObject | null = null
+  private loc: Record<string, WebGLUniformLocation | null> = {}
+  private e = [0, 0, 1, 1]
+
+  set(cx: number, cy: number, rx: number, ry: number) { this.e = [cx, cy, rx, ry] }
+
+  draw(gl: WebGL2RenderingContext, view: LayerView) {
+    if (!this.prog) {
+      this.prog = program(gl, BACKDROP_VS, BACKDROP_FS, [])
+      this.vao = gl.createVertexArray()
+      for (const n of ['ellipse', 'dpr', 'resH']) this.loc[n] = gl.getUniformLocation(this.prog, n)
+    }
+    gl.useProgram(this.prog)
+    gl.bindVertexArray(this.vao)
+    gl.uniform4f(this.loc.ellipse, this.e[0], this.e[1], this.e[2], this.e[3])
+    gl.uniform1f(this.loc.dpr, view.dpr)
+    gl.uniform1f(this.loc.resH, view.resH)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+  }
+
+  lost() { this.prog = null; this.vao = null }
+}
