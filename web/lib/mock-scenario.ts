@@ -256,7 +256,8 @@ const MODEL_STEPS: SimulationEvent[] = [
 // conversation and what re-caching it cost, a fork, an agent at work in the background after the
 // turn ends, reads the tools held read-only, a hook's ask only you can answer, and what each
 // compaction's summary cost. On 2.1.319: an MCP call that runs on in the background, and a call
-// refused without asking anyone.
+// refused without asking anyone. On 2.1.349 and later: shell commands in the background, one
+// moved there at its timeout and a dev server started there, and a document sent with a message.
 const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString()
 const minutesAhead = (m: number) => new Date(Date.now() + m * 60_000).toISOString()
 
@@ -320,7 +321,7 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
 
   // (2.1.335) You start another turn while the docs agent works, and stop it: the Interrupt hook
   // says who stopped it, and the turn's card says so
-  { time: 65.4, type: 'message', payload: { agent: 'orchestrator', role: 'user', content: 'Also add Adyen' } },
+  { time: 65.4, type: 'message', payload: { agent: 'orchestrator', role: 'user', content: "Also add Adyen: here's their API reference", attachments: [{ type: 'document', mediaType: 'application/pdf' }] } },
   { time: 65.9, type: 'turn_interrupted', payload: { agent: 'orchestrator', source: 'user', reason: 'stop', via: 'terminal' } },
   { time: 66.0, type: 'agent_idle', payload: { name: 'orchestrator' } },
 
@@ -362,6 +363,14 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
   { time: 47.5, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'mcp__staging__deploy_preview', result: 'Moved to the background as task deploy-41', tokenCost: 60, background: true, taskId: 'deploy-41' } },
   { time: 48.4, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Bash', args: 'git push --force origin payments', inputData: { command: 'git push --force origin payments' } } },
   { time: 48.6, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Bash', result: '[BLOCKED] Refused without asking', tokenCost: 0, isError: true, blocked: true, unasked: true, errorMessage: 'Refused without asking: permissions.denyInsteadOfPrompting is on' } },
+  // (2.1.349) Shell commands in the background: the dev server is started there and runs all
+  // session, which you don't wait on; the integration suite outlasts its timeout and is moved
+  // there, its card kept (and the time after the turn counted as a tool's) until its notification
+  { time: 48.7, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Bash', args: 'pnpm dev', inputData: { command: 'pnpm dev', run_in_background: true } } },
+  { time: 48.8, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Bash', result: 'Command running in background with ID: b9dev', tokenCost: 30, background: true, taskId: 'b9dev', backgroundReason: 'started' } },
+  { time: 48.9, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'Bash', args: 'pnpm test:integration', inputData: { command: 'pnpm test:integration', timeout: 60000 } } },
+  { time: 49.7, type: 'tool_call_end', payload: { agent: 'orchestrator', tool: 'Bash', result: 'Command was moved to the background as b7k2', tokenCost: 40, background: true, taskId: 'b7k2', backgroundReason: 'timeout' } },
+  { time: 70.2, type: 'tool_background_end', payload: { agent: 'orchestrator', tool: 'Bash', taskId: 'b7k2', status: 'completed', result: 'Background command "pnpm test:integration" completed (exit code 0)' } },
   // (Code Mode, 2.1.323+) One script counts the TODOs left in the new payment code: its card says
   // "Code" and how many calls it made, and they fly out of it, three Greps at once among them
   { time: 50.0, type: 'tool_call_start', payload: { agent: 'orchestrator', tool: 'REPL', toolUseId: 'tu-script-1', args: 'const files = glob("src/payments/**/*.ts") (+2 lines)', inputData: { code: 'const files = glob("src/payments/**/*.ts")\nconst todos = await Promise.all(files.map(f => grep("TODO", f)))\n({ files: files.length, todos: todos.flat().length })' } } },

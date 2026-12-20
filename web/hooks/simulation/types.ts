@@ -1,3 +1,4 @@
+import type { MessageAttachment } from '@/lib/background-work'
 import type {
   Agent,
   ToolCallNode,
@@ -59,6 +60,8 @@ export interface ConversationMessage {
   timestamp: number
   toolName?: string
   inputData?: Record<string, unknown>
+  /** The images and documents you sent with this message */
+  attachments?: MessageAttachment[]
 }
 
 /** Max canvas message bubbles kept per agent (oldest are dropped) */

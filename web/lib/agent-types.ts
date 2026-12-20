@@ -32,6 +32,9 @@ export interface Agent {
   /** tokensUsed is the API's own count (the agent-flow-bridge mod), not an estimate from the transcript */
   isTokensMeasured?: boolean
   tokensMax: number
+  /** The context window Claude Code named for its model (a hook since 2.1.345, or the bridge mod),
+   *  kept while the model stays: tokensMax is then not the family's guess */
+  measuredWindow?: { model: string; size: number }
   contextBreakdown: ContextBreakdown
   toolCalls: number
   timeAlive: number
@@ -308,10 +311,13 @@ export interface ToolCallNode {
   /** Refused at an ask no dialog showed for, so nobody was asked (`permissions.denyInsteadOfPrompting`,
    *  2.1.319, or a session nobody can be asked in) */
   unasked?: boolean
-  /** An MCP call that returned before its result and goes on in the background as a task (2.1.319):
-   *  it stays `running` until its task notification ends it, while its agent works on */
+  /** A call that returned before its result and goes on in the background as a task: an MCP call
+   *  (2.1.319), or a shell command started there or moved there while it ran. It stays `running`
+   *  until its task notification ends it, while its agent works on */
   background?: boolean
   taskId?: string
+  /** Why a shell command went on in the background: `started` there, `timeout`, `you`... */
+  backgroundReason?: string
   /** The call's tool_use_id, where the canvas tells calls apart by it: a Code Mode script and the
    *  calls it made (the bridge mod) */
   toolUseId?: string

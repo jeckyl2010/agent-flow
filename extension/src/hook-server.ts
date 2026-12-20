@@ -13,6 +13,10 @@ import { estimateTokenCost } from './token-estimator'
 import { createLogger } from './logger'
 import { markModSession, forgetModSession, nameReportedAgent } from './mod-sessions'
 import { permissionWhy } from './permission-why'
+import { endedShellTasks, hookContextWindow, shellBackground } from './background-calls'
+
+/** The command hooks that name the model and its context window (2.1.345) */
+const WINDOW_HOOKS = new Set(['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'Stop', 'SubagentStop'])
 
 const log = createLogger('HookServer')
 
@@ -123,11 +127,19 @@ interface HookPayload {
   background?: boolean
   /** SubagentStop (mod only): the report the subagent handed back */
   answer?: string
+  /** SubagentStop (command hook): its last reply, or the report it handed back through a tool
+   *  (2.1.353) */
+  last_assistant_message?: string
+  /** PostToolUse (mod only): why a shell command went on in the background (`started`, `timeout`...) */
+  background_reason?: string
+  /** AgentWindow (mod only): the context window of `model`, as a classic hook named it */
+  context_window_size?: number
   // Stop (mod only): what the API said of a refusal that ended the turn
   refusal?: { category: string | null; explanation: string | null }
   // SessionMeasure (mod only): the main conversation's context window, the fill auto-compaction
-  // runs at, and the rate-limit windows
-  context_window?: number
+  // runs at, and the rate-limit windows. On a command hook (2.1.345: tool, permission, Stop and
+  // SubagentStop hooks) it is `{ context_window_size }`, the window of the hook's `model`
+  context_window?: number | { context_window_size?: number }
   compact_threshold?: number
   /** The context idle compaction needs (CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS), where it isn't 200K */
   idle_compact_min_tokens?: number
@@ -183,6 +195,13 @@ interface SessionHookState {
   isModFed: boolean
   /** Each agent's model as last reported (by name), so a change is shown once */
   models: Map<string, string>
+  /** Each agent's model and context window as a hook last named them (by name), so a change is
+   *  shown once */
+  windows: Map<string, string>
+  /** Shell commands a command hook saw go on in the background, by task: no task notification
+   *  reaches the command hooks, so the Stop hook's list of what still runs ends them, or their
+   *  subagent's stop where they end with it */
+  shellTasks: Map<string, { agent: string; tool: string; endsWithAgent: boolean }>
   /** Each agent's measured usage so far (by name), per model: sent whole with every request, so
    *  a page that connects late still shows it all */
   usageTotals: Map<string, UsageTotals>
@@ -306,7 +325,7 @@ export class HookServer implements vscode.Disposable {
   private getOrCreateSession(sessionId: string): SessionHookState {
     let state = this.sessionState.get(sessionId)
     if (!state) {
-      state = { startTime: Date.now(), agentNames: new Map(), agentParents: new Map(), toolUses: new Map(), sawPermissionRequest: false, isModFed: false, models: new Map(), usageTotals: new Map(), isResumeShown: false }
+      state = { startTime: Date.now(), agentNames: new Map(), agentParents: new Map(), toolUses: new Map(), sawPermissionRequest: false, isModFed: false, models: new Map(), windows: new Map(), shellTasks: new Map(), usageTotals: new Map(), isResumeShown: false }
       this.sessionState.set(sessionId, state)
     }
     return state
@@ -403,6 +422,13 @@ export class HookServer implements vscode.Disposable {
       case 'WorkflowStatus':
         this.handleWorkflowStatus(payload)
         break
+      case 'AgentWindow':
+        this.handleAgentWindow(payload, payload.context_window_size)
+        break
+    }
+    // A command hook names the model and its context window (2.1.345), a subagent's its own
+    if (payload.agent_flow_source !== 'mod' && WINDOW_HOOKS.has(eventName)) {
+      this.handleAgentWindow(payload, hookContextWindow(payload.context_window))
     }
   }
 
@@ -501,6 +527,16 @@ export class HookServer implements vscode.Disposable {
     // Build discovery for file-related tools
     const discovery = buildDiscovery(toolName, extractFilePath(payload.tool_input), result)
 
+    // Gone on in the background: as the mod says, or as a shell command's result says (a command
+    // hook's `tool_response` is the tool's own result), its end brought by a task notification
+    const shell = payload.background === true ? undefined : shellBackground(toolName, payload.tool_response, (payload.tool_input as { run_in_background?: unknown } | undefined)?.run_in_background === true)
+    const background = payload.background === true
+      ? { background: true, ...(payload.task_id ? { taskId: payload.task_id } : {}), ...(payload.background_reason ? { backgroundReason: payload.background_reason } : {}) }
+      : shell ? { background: true, taskId: shell.taskId, backgroundReason: shell.reason } : {}
+    if (shell) {
+      this.getOrCreateSession(payload.session_id).shellTasks.set(shell.taskId, { agent: agentName, tool: toolName, endsWithAgent: shell.endsWithAgent })
+    }
+
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
       type: 'tool_call_end',
@@ -511,7 +547,7 @@ export class HookServer implements vscode.Disposable {
         tokenCost,
         ...(discovery ? { discovery } : {}),
         ...(payload.read_only === true ? { readOnly: true } : {}),
-        ...(payload.background === true ? { background: true, ...(payload.task_id ? { taskId: payload.task_id } : {}) } : {}),
+        ...background,
         ...scriptFields(payload),
         ...toolsUsedFields(payload),
       },
@@ -696,6 +732,13 @@ export class HookServer implements vscode.Disposable {
     const agentId = payload.agent_id || ''
     const sessionAgents = this.sessionState.get(payload.session_id)?.agentNames
     const childName = sessionAgents?.get(agentId) || 'subagent'
+    // Its commands that end with its final response have ended (no notification follows them)
+    const shells = this.sessionState.get(payload.session_id)?.shellTasks
+    for (const [taskId, task] of shells ?? []) {
+      if (task.agent !== childName || !task.endsWithAgent) continue
+      shells!.delete(taskId)
+      this.emitShellEnd(payload.session_id, taskId, task, 'killed', 'Ended with its agent')
+    }
     // agent_id names the subagent stopping, not its parent
     const parentName = this.sessionState.get(payload.session_id)?.agentParents.get(agentId) || ORCHESTRATOR_NAME
 
@@ -703,7 +746,7 @@ export class HookServer implements vscode.Disposable {
       time: this.elapsedSeconds(payload.session_id),
       type: 'subagent_return',
       // The report it handed back, as the transcript parser shows a subagent's result
-      payload: { child: childName, parent: parentName, summary: payload.answer?.slice(0, ARGS_MAX) || `${payload.agent_type} complete` },
+      payload: { child: childName, parent: parentName, summary: (payload.answer || payload.last_assistant_message)?.slice(0, ARGS_MAX) || `${payload.agent_type} complete` },
     }, payload.session_id)
 
     // Stopped (a workflow's agent Claude stopped while the run goes on, 2.1.333) or failed, where
@@ -753,6 +796,7 @@ export class HookServer implements vscode.Disposable {
   }
 
   private handleStop(payload: HookPayload): void {
+    this.endShellTasks(payload)
     // A turn that ended on a refusal or an API error, not with an answer (mod only)
     if (payload.reason === 'refusal' || payload.reason === 'error') {
       this.emit({
@@ -770,6 +814,29 @@ export class HookServer implements vscode.Disposable {
       type: 'agent_complete',
       payload: { name: ORCHESTRATOR_NAME },
     }, payload.session_id)
+  }
+
+  /** The main conversation's shell commands in the background that its Stop hook no longer lists
+   *  as running (2.1.329 lists them): they have ended, the transcript's notification saying how
+   *  where a watcher reads it. An engine whose Stop lists nothing leaves them to the session's end */
+  private endShellTasks(payload: HookPayload): void {
+    const shells = this.sessionState.get(payload.session_id)?.shellTasks
+    if (!shells?.size) return
+    // The list holds the main conversation's tasks alone
+    const mains = [...shells].filter(([, task]) => task.agent === ORCHESTRATOR_NAME).map(([taskId]) => taskId)
+    for (const { taskId, status } of endedShellTasks(mains, payload.background_tasks) ?? []) {
+      const task = shells.get(taskId)!
+      shells.delete(taskId)
+      this.emitShellEnd(payload.session_id, taskId, task, status || 'completed', `No longer running as the turn ended${status ? ` (${status})` : ''}`)
+    }
+  }
+
+  private emitShellEnd(sessionId: string, taskId: string, task: { agent: string; tool: string }, status: string, result: string): void {
+    this.emit({
+      time: this.elapsedSeconds(sessionId),
+      type: 'tool_background_end',
+      payload: { agent: task.agent, tool: task.tool, taskId, status, result, isError: status === 'failed' },
+    }, sessionId)
   }
 
   /** What the main conversation left running as its turn ended, as Claude Code listed it (mod
@@ -858,7 +925,7 @@ export class HookServer implements vscode.Disposable {
    *  the model's family; the fill auto-compaction runs at; and how much of each rate-limit window
    *  is used. */
   private handleSessionMeasure(payload: HookPayload): void {
-    if (!payload.context_window) return
+    if (typeof payload.context_window !== 'number' || !payload.context_window) return
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
       type: 'session_measure',
@@ -924,6 +991,25 @@ export class HookServer implements vscode.Disposable {
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
+
+  /** An agent's model and the context window Claude Code gives it, where the web would guess the
+   *  window from the model's family. Left out for an agent this server has no node for */
+  private handleAgentWindow(payload: HookPayload, size: number | undefined): void {
+    if (!payload.model || !size) return
+    const state = this.sessionState.get(payload.session_id)
+    if (!state || (payload.agent_id && !state.agentNames.has(payload.agent_id))) return
+    const agent = this.resolveAgentName(payload)
+    // A hook's model carries its `[1m]` tag, which the transcript's and the API's don't
+    const model = payload.model.replace(/\[[^\]]*\]$/, '')
+    const seen = `${model} ${size}`
+    if (state.windows.get(agent) === seen) return
+    state.windows.set(agent, seen)
+    this.emit({
+      time: this.elapsedSeconds(payload.session_id),
+      type: 'model_detected',
+      payload: { agent, model, contextWindow: size },
+    }, payload.session_id)
+  }
 
   private resolveAgentName(payload: HookPayload): string {
     // If this event has an agent_id, look it up in the session's agent names.

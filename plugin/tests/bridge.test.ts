@@ -910,3 +910,65 @@ test('a script settle in a text with no delivery line (a pasted transcript) ends
 
   expect(posts.map(p => p.body).filter(b => b.hook_event_name === 'BackgroundToolEnd')).toEqual([])
 })
+
+test('a shell command moved to the background is sent with why, and its end when the task notification brings it', async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  on('tool.call', (_$, e) => (e.tool_use_id === 'tu-t'
+    ? { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b7k2', timedOutAfterMs: 120000 } as never, text: 'Command was moved to the background as b7k2.' }
+    : { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b9dev' } as never, text: 'Command running in background with ID: b9dev.' }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }) as never)
+
+  await $.tool.call({ tool: 'Bash', command: 'pnpm test', tool_use_id: 'tu-t' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'pnpm dev', run_in_background: true, tool_use_id: 'tu-d' } as never)
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>b7k2</task-id>\n<tool-use-id>tu-t</tool-use-id>\n<status>failed</status>\n<summary>Background command "pnpm test" failed with exit code 1</summary>\n</task-notification>' } as never)
+  await clock.settle()
+
+  const bodies = posts.map(p => p.body)
+  expect(bodies.filter(b => b.hook_event_name === 'PostToolUse').map(b => [b.tool_use_id, b.background, b.task_id, b.background_reason])).toEqual([
+    ['tu-t', true, 'b7k2', 'timeout'],
+    ['tu-d', true, 'b9dev', 'started'],
+  ])
+  expect(bodies.filter(b => b.hook_event_name === 'BackgroundToolEnd')).toEqual([expect.objectContaining({
+    tool_name: 'Bash', tool_use_id: 'tu-t', task_id: 'b7k2', status: 'failed',
+    summary: 'Background command "pnpm test" failed with exit code 1',
+  })])
+})
+
+test("a synchronous subagent's background command ends with its final response", async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  on('tool.call', () => ({
+    result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b3', backgroundEndsWithFinalResponse: true } as never,
+    text: 'Command was moved to the background as b3.',
+  }) as never)
+  on('turn.complete', () => ({ text: '' }))
+
+  await $.tool.call({ tool: 'Bash', command: 'sleep 300', tool_use_id: 'tu-s', agentId: 'sub-1' } as never)
+  await $.turn.complete({ answer: 'done', durationMs: 10, isAborted: false, turnId: 't1', agentId: 'sub-1', reason: 'completed' } as never)
+  await clock.settle()
+
+  const bodies = posts.map(p => p.body)
+  // Why it moved (a report to deliver) is an internal field the mod doesn't get: it asked for no background, so it moved
+  expect(bodies.find(b => b.hook_event_name === 'PostToolUse')!.background_reason).toEqual('moved')
+  expect(bodies.filter(b => b.hook_event_name === 'BackgroundToolEnd')).toEqual([expect.objectContaining({
+    tool_use_id: 'tu-s', task_id: 'b3', status: 'killed', agent_id: 'sub-1',
+  })])
+})
+
+test("the model and context window a hook names are sent once for each agent, a subagent's its own", async ($, on) => {
+  const { clock, posts } = agentFlow(on)
+  on('classic.PermissionRequest', () => ({}))
+  on('classic.Stop', () => ({}))
+
+  const main = { session_id: 'session-1', tool_name: 'Bash', tool_input: { command: 'rm -rf build' }, model: 'claude-opus-5-5[1m]', context_window: { context_window_size: 1_000_000 } }
+  await $.classic.PermissionRequest(main as never)
+  await $.classic.Stop({ session_id: 'session-1', model: 'claude-opus-5-5[1m]', context_window: { context_window_size: 1_000_000 } } as never)
+  await $.classic.PermissionRequest({ ...main, agent_id: 'sub-1', model: 'claude-haiku-5-5', context_window: { context_window_size: 200_000 } } as never)
+  await $.classic.Stop({ session_id: 'session-1' } as never) // an engine before 2.1.345 names neither
+  await clock.settle()
+
+  const windows = posts.map(p => p.body).filter(b => b.hook_event_name === 'AgentWindow')
+  expect(windows.map(b => [b.agent_id, b.model, b.context_window_size])).toEqual([
+    [undefined, 'claude-opus-5-5[1m]', 1_000_000],
+    ['sub-1', 'claude-haiku-5-5', 200_000],
+  ])
+})

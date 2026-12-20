@@ -117,10 +117,15 @@ const readOnly = new Set<string>()
  *  with none shown was refused without asking (`permissions.denyInsteadOfPrompting`, 2.1.319, or a
  *  session nobody can be asked in) */
 const shownAsks = new Set<string>()
-/** An MCP call that returned before its result: moved to the background after two minutes, or run
- *  by its server as an MCP task (2.1.319 in the terminal). tool_use_id → its call, until a task
- *  notification brings the result */
-const backgroundMcp = new Map<string, { tool: string; taskId?: string; agentId?: string }>()
+/** A call that returned before its result and goes on in the background as a task: an MCP call
+ *  moved there after two minutes or run by its server as an MCP task (2.1.319 in the terminal), or
+ *  a shell command started there or moved there while it ran. tool_use_id → its call, until a task
+ *  notification brings the result, or its agent's end where the command ends with it */
+const backgroundCalls = new Map<string, { tool: string; taskId?: string; agentId?: string; endsWithAgent?: boolean }>()
+/** agentId ('' for the main conversation) → the model and context window last sent for it */
+const windows = new Map<string, string>()
+/** The tools whose result says when their command went on in the background */
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
 /** A Workflow call's run (2.1.292+), by the background task it runs as: a notification names the
  *  task, a run's agents their run. Kept after a pause, which a resume under the same run follows */
 const workflowTasks = new Map<string, { runId: string; toolUseId?: string }>()
@@ -280,7 +285,8 @@ export const register: Register = (on, options) => {
     asks.clear()
     readOnly.clear()
     shownAsks.clear()
-    backgroundMcp.clear()
+    backgroundCalls.clear()
+    windows.clear()
     workflowTasks.clear()
     scripts.clear()
     asyncScripts.clear()
@@ -353,6 +359,9 @@ export const register: Register = (on, options) => {
   // would refuse the whole module (PreSkillShellCommand is 2.1.332's), and a glob loads on every
   // engine. Each event this doesn't read goes on as it came
   on('classic.*', async ($, e, next) => {
+    // The model and its context window, on tool, permission and Stop hooks (2.1.345): a subagent's
+    // own, where session.measure gives only the main conversation's
+    sendWindow($, e as { model?: unknown; context_window?: unknown; agent_id?: unknown })
     if (next.is('classic.PermissionRequest', e)) {
       // The dialog's event names no call: it is the latest ask for this tool in this agent's loop
       const asked = [...asks].reverse().find(([, a]) => a.tool === e.tool_name && a.agentId === e.agent_id)
@@ -420,8 +429,8 @@ export const register: Register = (on, options) => {
   })
 
   // A background task's end reaches the conversation as a task notification: the result of an MCP
-  // call that went on in the background, or a workflow run that ended, was stopped or (2.1.321,
-  // when Claude is told so) paused
+  // call or a shell command that went on in the background, or a workflow run that ended, was
+  // stopped or (2.1.321, when Claude is told so) paused
   on('prompt.submit', async ($, e, next) => {
     if (e.origin?.kind === 'task-notification' || e.text.includes('<task-notification>')) readTaskNotifications($, e.text)
     // A Code Mode script's settle can reach the conversation as a message too, outside a Poll
@@ -481,6 +490,7 @@ export const register: Register = (on, options) => {
         ...(e.answer.trim() ? { answer: e.answer.slice(0, OUTPUT_MAX) } : {}),
       })
       if (e.reason === 'error') notify($, `A subagent failed: ${descriptions.get(e.agentId) || agentTypes.get(e.agentId) || e.agentId}`)
+      endCommandsOf($, e.agentId)
       forgetAgent(e.agentId)
     } else {
       isTurnRunning = false
@@ -740,7 +750,12 @@ async function reportToolCall(
     } else {
       const text = ran.text ?? ''
       const moved = tool.startsWith('mcp__') && tool_use_id ? MCP_BACKGROUND.exec(text) : null
-      if (moved && tool_use_id) backgroundMcp.set(tool_use_id, { tool, taskId: moved[1], agentId })
+      // A shell command that runs on in the background: started there, or moved there while it ran
+      const shell = SHELL_TOOLS.has(tool) ? shellBackground(ran.result, input.run_in_background === true) : undefined
+      const taskId = shell?.taskId ?? moved?.[1]
+      if (taskId && tool_use_id) {
+        backgroundCalls.set(tool_use_id, { tool, taskId, agentId, ...(shell?.endsWithAgent ? { endsWithAgent: true } : {}) })
+      }
       if (tool === 'Workflow') rememberWorkflow(ran.result, tool_use_id)
       // A script's receipt on the async lane: it runs on as task `eval-N` until its settle
       const receipt = isScript ? scriptReceipt(ran.result) : undefined
@@ -750,7 +765,7 @@ async function reportToolCall(
       }
       send($, {
         hook_event_name: 'PostToolUse', ...ended, tool_response: text,
-        ...(moved ? { background: true, task_id: moved[1] } : {}),
+        ...(taskId ? { background: true, task_id: taskId, ...(shell ? { background_reason: shell.reason } : {}) } : {}),
         ...(receipt !== undefined ? { background: true, task_id: evalTask(receipt) } : {}),
         ...(isScript && receipt === undefined ? scriptTools(ran.result) : {}),
       })
@@ -869,8 +884,8 @@ function rememberWorkflow(result: unknown, toolUseId: string | undefined): void 
   }
 }
 
-/** Sends what each task notification in `text` ends: a background MCP call's result, or a
- *  workflow run's status */
+/** Sends what each task notification in `text` ends: the result of an MCP call or a shell command
+ *  in the background, or a workflow run's status */
 function readTaskNotifications($: EngineInterface, text: string): void {
   for (const [, body] of text.matchAll(TASK_NOTIFICATION)) {
     const tag = (name: string) => xmlTag(body!, name)
@@ -880,13 +895,13 @@ function readTaskNotifications($: EngineInterface, text: string): void {
     // A pause tells Claude how to resume the run, where its status may say only that it stopped
     const status = /Resume the paused workflow/.test(body!) ? 'paused' : tag('status') ?? 'completed'
 
-    const mcpId = toolUseId && backgroundMcp.has(toolUseId) ? toolUseId
-      : [...backgroundMcp].find(([, c]) => c.taskId && c.taskId === taskId)?.[0]
-    if (mcpId) {
-      const call = backgroundMcp.get(mcpId)!
-      backgroundMcp.delete(mcpId)
+    const callId = toolUseId && backgroundCalls.has(toolUseId) ? toolUseId
+      : [...backgroundCalls].find(([, c]) => c.taskId && c.taskId === taskId)?.[0]
+    if (callId) {
+      const call = backgroundCalls.get(callId)!
+      backgroundCalls.delete(callId)
       send($, {
-        hook_event_name: 'BackgroundToolEnd', tool_name: call.tool, tool_use_id: mcpId,
+        hook_event_name: 'BackgroundToolEnd', tool_name: call.tool, tool_use_id: callId,
         ...(call.taskId ? { task_id: call.taskId } : {}), status,
         ...(summary ? { summary } : {}), ...(tag('result') ? { tool_response: tag('result')!.slice(0, OUTPUT_MAX) } : {}),
         ...agentFields(call.agentId),
@@ -937,12 +952,14 @@ function endStoppedAgent($: EngineInterface, agentId: string, status: string): v
   endedByStatus.add(agentId)
   send($, { hook_event_name: 'SubagentStop', ...agentFields(agentId), reason: status === 'failed' ? 'error' : 'aborted' })
   if (status === 'failed') notify($, `A subagent failed: ${descriptions.get(agentId) || agentTypes.get(agentId) || agentId}`)
+  endCommandsOf($, agentId)
   forgetAgent(agentId)
 }
 
 function endTeammate($: EngineInterface, agentId: string, reason: string): void {
   send($, { hook_event_name: 'SubagentStop', ...agentFields(agentId), reason })
   teammates.delete(agentId)
+  endCommandsOf($, agentId)
   forgetAgent(agentId)
 }
 
@@ -972,7 +989,51 @@ async function clockNow($: EngineInterface): Promise<number | undefined> {
 }
 
 /** What the bridge kept of an agent that has ended */
+/** The model and context window an agent last ran on, as a hook last named them: sent on change */
+function sendWindow($: EngineInterface, e: { model?: unknown; context_window?: unknown; agent_id?: unknown }): void {
+  const size = (e.context_window as { context_window_size?: unknown } | undefined)?.context_window_size
+  if (typeof e.model !== 'string' || !e.model || typeof size !== 'number' || size <= 0) return
+  const agentId = typeof e.agent_id === 'string' ? e.agent_id : undefined
+  const seen = `${e.model} ${size}`
+  if (windows.get(agentId ?? '') === seen) return
+  windows.set(agentId ?? '', seen)
+  send($, { hook_event_name: 'AgentWindow', model: e.model, context_window_size: size, ...agentFields(agentId) })
+}
+
+/** Ends the background commands that end with their agent's final response (a synchronous
+ *  subagent's): no task notification follows them */
+function endCommandsOf($: EngineInterface, agentId: string): void {
+  for (const [id, call] of backgroundCalls) {
+    if (call.agentId !== agentId || !call.endsWithAgent) continue
+    backgroundCalls.delete(id)
+    send($, {
+      hook_event_name: 'BackgroundToolEnd', tool_name: call.tool, tool_use_id: id,
+      ...(call.taskId ? { task_id: call.taskId } : {}), status: 'killed',
+      summary: 'Ended with its agent', ...agentFields(agentId),
+    })
+  }
+}
+
+/** Why a shell command went on in the background, from its result's own fields */
+/** Most reasons for a move are internal fields this API leaves out: a call that asked for none
+ *  (`run_in_background`) and says no more was `moved`. The host reads the same (background-calls.ts) */
+function shellBackground(result: unknown, startedThere: boolean): { taskId: string; reason: string; endsWithAgent: boolean } | undefined {
+  if (!result || typeof result !== 'object') return undefined
+  const r = result as Record<string, unknown>
+  if (typeof r.backgroundTaskId !== 'string' || !r.backgroundTaskId) return undefined
+  const reason = typeof r.timedOutAfterMs === 'number' ? 'timeout'
+    : r.backgroundedByUser === true ? 'you'
+    : r.backgroundedToDeliverMessage === true ? 'message'
+    : r.backgroundedForAgentReport === true ? 'agent-report'
+    : r.backgroundedAfterJob === true ? 'after-job'
+    : r.backgroundedByPlugin === true || r.backgroundedByTurnAbort === true ? 'plugin'
+    : typeof r.backgroundLimitMs === 'number' ? 'cap'
+    : startedThere ? 'started' : 'moved'
+  return { taskId: r.backgroundTaskId, reason, endsWithAgent: r.backgroundEndsWithFinalResponse === true }
+}
+
 function forgetAgent(agentId: string): void {
+  windows.delete(agentId)
   workflowAgents.delete(agentId)
   agentTypes.delete(agentId)
   statuses.delete(agentId)

@@ -4,6 +4,7 @@ import { appendConversation, asString, asNumber, asBoolean, LABEL_LEN_NAME, LABE
 import type { MutableEventState } from './process-event'
 import { revealedChars } from '@/components/agent-visualizer/canvas/bubble-utils'
 import { BUBBLE_FADE_IN } from '@/lib/canvas-constants'
+import { readAttachments } from '@/lib/background-work'
 
 /** A user message that is only Claude Code's note for an attached image or pasted text */
 const ATTACHMENT_NOTE = /^\[(Image|Pasted text)\b[^\]]*\]\s*$/
@@ -19,6 +20,8 @@ export function handleMessage(
   // A block the agent-flow-bridge mod streams arrives again as it grows: same streamId, longer content
   const streamId = typeof payload.streamId === 'string' ? payload.streamId : undefined
   const isStreaming = streamId !== undefined && asBoolean(payload.isPartial)
+  // The images and documents you sent with it
+  const attachments = role === 'user' ? readAttachments(payload.attachments) : undefined
 
   // Map role to conversation message type
   const msgType: ConversationMessage['type'] =
@@ -93,7 +96,7 @@ export function handleMessage(
     appendConversation(state.conversations, agentName, { id, type: msgType, content, timestamp: currentTime })
     return
   }
-  appendConversation(state.conversations, agentName, { type: msgType, content, timestamp: currentTime })
+  appendConversation(state.conversations, agentName, { type: msgType, content, timestamp: currentTime, ...(attachments ? { attachments } : {}) })
 }
 
 export function handleContextUpdate(

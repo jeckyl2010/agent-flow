@@ -180,6 +180,8 @@ export interface PendingToolCall {
   name: string
   args: string
   filePath?: string
+  /** Asked to run in the background (`run_in_background`), as a dev server or a watch is */
+  inBackground?: boolean
   startTime: number
 }
 

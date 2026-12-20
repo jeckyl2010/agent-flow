@@ -12,6 +12,17 @@ export interface ContextWindowOptions {
  *  2.1.326 an ID it doesn't, such as a gateway's `claude-sonnet-latest` or another vendor's, gets
  *  1M, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` sets it for one that starts with `claude-`. Where the
  *  mod reports the session's real window, that stands over this estimate */
+/** An agent's context window once its model is known: the one Claude Code named (a hook, or the
+ *  bridge mod's measurement) where given, else the one named before for the same model, else the
+ *  model family's. A model switch drops a named window, which was that model's */
+export function agentWindow(
+  model: string, named: number | undefined, before: { model: string; size: number } | undefined, guess: number,
+): { tokensMax: number; measuredWindow?: { model: string; size: number } } {
+  if (named && named > 0) return { tokensMax: named, measuredWindow: { model, size: named } }
+  if (before && before.model === model) return { tokensMax: before.size, measuredWindow: before }
+  return { tokensMax: guess }
+}
+
 export function contextWindowSize(modelId: string | undefined, options: ContextWindowOptions = {}): number {
   const { disable1MContext = false, maxContextTokens } = options
   const capped = (size: number) => disable1MContext ? Math.min(size, DEFAULT_CONTEXT_SIZE) : size
