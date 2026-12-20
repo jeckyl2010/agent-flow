@@ -312,3 +312,119 @@ export class BackdropLayer implements Layer {
 
   lost() { this.prog = null; this.vao = null }
 }
+
+// ── Agents' bodies ────────────────────────────────────────────────────────────────
+
+const AGENT_VS = `#version 300 es
+uniform vec2 res;
+uniform vec3 cam;      // pan x, y, zoom
+uniform float frameDpr;
+in vec2 corner;
+in vec4 a0;            // x, y (the drawing's units), r, opacity
+in vec4 a1;            // the state's color, the ring's alpha
+in vec4 a2;            // the ring's width, its dash on and off (0: solid), the dash's offset
+in vec4 a3;            // the scanline's middle y, half height, peak alpha; the outer ring's radius
+out vec2 vLocal;       // from the center, the drawing's units
+flat out vec4 v0; flat out vec4 v1; flat out vec4 v2; flat out vec4 v3;
+void main() {
+  v0 = a0; v1 = a1; v2 = a2; v3 = a3;
+  // A square round the outer ring and its fringe (the hexagon's corners are r from the center)
+  float reach = a3.w + 1.0 + 3.0 / (frameDpr * cam.z);
+  vLocal = corner * reach;
+  vec2 p = (a0.xy + vLocal) * cam.z + cam.xy;
+  vec2 c = p / res * 2.0 - 1.0;
+  gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
+}`
+
+const AGENT_FS = `#version 300 es
+precision highp float;
+uniform vec3 cam;
+uniform float dpr;
+uniform float frameDpr;
+uniform vec4 interior;   // the inside's color, premultiplied
+uniform float outerAlpha;
+in vec2 vLocal;
+flat in vec4 v0; flat in vec4 v1; flat in vec4 v2; flat in vec4 v3;
+out vec4 outColor;
+
+// The distance from a hexagon of radius R (pointed at the top) round the center, mitred at its corners
+float hexDist(vec2 q, float R) {
+  q = abs(q);
+  return max(q.x, dot(q, vec2(0.5, 0.8660254037844386))) - R * 0.8660254037844386;
+}
+// A stroke along it, its distance in CSS pixels, as the painter's strips cover: a line thinner than a
+// device pixel drawn a pixel wide and dimmed
+float strokeCover(float d, float widthCss) {
+  float hw = widthCss * 0.5, least = 0.5 / frameDpr, dim = 1.0;
+  if (hw < least) { dim = hw / least; hw = least; }
+  return abs(d) > hw + 1.0 / frameDpr ? 0.0 : clamp((hw - abs(d)) * dpr + 0.5, 0.0, 1.0) * dim;
+}
+// A fill's edge, as the painter's fringe: whole inside, half at the edge, nothing half a pixel out
+float fillCover(float d) { return d < 0.0 ? 1.0 : clamp(0.5 - d * dpr, 0.0, 1.0); }
+vec4 over(vec4 top, vec4 under) { return top + under * (1.0 - top.a); }
+
+void main() {
+  float z = cam.z, r = v0.z;
+  vec2 q = vLocal;
+  vec3 color = v1.rgb;
+  vec4 c = vec4(0.0);
+  // The ambient outer ring: a line 1 wide, the state's color faint
+  c = over(vec4(color, 1.0) * outerAlpha * strokeCover(hexDist(q, v3.w) * z, z), c);
+  // The inside, and the scanline crossing it
+  float dIn = hexDist(q, r) * z;
+  float inside = fillCover(dIn);
+  c = over(interior * inside, c);
+  float t = (q.y - (v3.x - v3.y)) / (2.0 * v3.y);
+  float band = t < 0.0 || t > 1.0 ? 0.0 : 1.0 - abs(2.0 * t - 1.0);
+  c = over(vec4(color, 1.0) * v3.z * band * inside, c);
+  // The state's ring, dashed along the outline from its top corner, clockwise
+  float cover = strokeCover(dIn, v2.x * z);
+  if (v2.y > 0.0 && cover > 0.0) {
+    float a = atan(q.y, q.x) + 1.5707963267948966;
+    if (a < 0.0) a += 6.283185307179586;
+    float k = min(floor(a / 1.0471975511965976), 5.0);
+    float a0 = k * 1.0471975511965976 - 1.5707963267948966, a1 = a0 + 1.0471975511965976;
+    vec2 p0 = r * vec2(cos(a0), sin(a0)), p1 = r * vec2(cos(a1), sin(a1));
+    float s = k * r + dot(q - p0, normalize(p1 - p0));
+    float period = v2.y + v2.z;
+    float phase = mod(s + v2.w, period);
+    if (phase >= v2.y) cover = 0.0;
+  }
+  c = over(vec4(color, 1.0) * v1.a * cover, c);
+  outColor = c * v0.w;
+}`
+
+/** The agents' hexagons, one instance each: outer ring, inside, scanline and state ring, in that order */
+export class AgentBodyLayer implements Layer {
+  private gpu = new Instances(AGENT_VS, AGENT_FS, [4, 4, 4, 4], ['a0', 'a1', 'a2', 'a3'])
+  private cam = [0, 0, 1]
+  private interior = [0, 0, 0, 0]
+  private outerAlpha = 0
+
+  /** This frame's agents, 16 numbers each (see AGENT_VS), at the view's pan and zoom */
+  set(data: ArrayLike<number>, count: number, cam: readonly [number, number, number], interior: string, outerAlpha: number) {
+    this.cam = [cam[0], cam[1], cam[2]]
+    const [r, g, b, a] = rgba(interior)
+    this.interior = [r * a, g * a, b * a, a]
+    this.outerAlpha = outerAlpha
+    this.gpu.reserve(count)
+    const d = this.gpu.data
+    for (let i = 0; i < count * 16; i++) d[i] = data[i]
+    this.gpu.count = count
+    this.gpu.dirty = true
+  }
+
+  draw(gl: WebGL2RenderingContext, view: LayerView) {
+    if (!this.gpu.use(gl)) return
+    const u = (n: string) => this.gpu.u(gl, n)
+    gl.uniform2f(u('res'), view.resW, view.resH)
+    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
+    gl.uniform1f(u('frameDpr'), view.frameDpr)
+    gl.uniform1f(u('dpr'), view.dpr)
+    gl.uniform4f(u('interior'), this.interior[0], this.interior[1], this.interior[2], this.interior[3])
+    gl.uniform1f(u('outerAlpha'), this.outerAlpha)
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.gpu.count)
+  }
+
+  lost() { this.gpu.lost() }
+}

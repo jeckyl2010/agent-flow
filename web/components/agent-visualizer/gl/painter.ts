@@ -13,7 +13,7 @@
  */
 import { VERTEX as FULLSCREEN, blurShader } from '../gl-bloom'
 import { benchProbe } from '@/lib/bench-probe'
-import { BackdropLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
+import { AgentBodyLayer, BackdropLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
 
 const VERTEX = `#version 300 es
 uniform vec2 res;
@@ -218,6 +218,7 @@ export class Painter {
   private marks: Array<{ at: number; layer: Layer }> = []
   private hexLayer = new HexGridLayer()
   private backdropLayer = new BackdropLayer()
+  private agentLayer = new AgentBodyLayer()
   /** Dot layers, reused from frame to frame in the order they're asked for */
   private dotLayers: DotsLayer[] = []
   private dotsUsed = 0
@@ -293,7 +294,7 @@ export class Painter {
     gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.enableVertexAttribArray(2)
     // Made again on this context when it's needed
     this.bloomProgs = null; this.bloomTargets = []
-    this.hexLayer.lost(); this.backdropLayer.lost(); for (const l of this.dotLayers) l.lost()
+    this.hexLayer.lost(); this.backdropLayer.lost(); this.agentLayer.lost(); for (const l of this.dotLayers) l.lost()
     this.ring = Array.from({ length: 3 }, () => ({ vbo: gl.createBuffer(), ibo: gl.createBuffer(), vCap: 0, iCap: 0 }))
 
     this.atlasTex = gl.createTexture()
@@ -490,6 +491,13 @@ export class Painter {
   hexGrid(transform: { x: number; y: number; scale: number }, width: number, height: number, time: number, color: string) {
     this.hexLayer.set(transform, width, height, time, color)
     this.layer(this.hexLayer)
+  }
+
+  /** The agents' hexagons as a layer: see AgentBodyLayer */
+  agentBodies(data: ArrayLike<number>, count: number, cam: readonly [number, number, number], interior: string, outerAlpha: number) {
+    if (count === 0) return
+    this.agentLayer.set(data, count, cam, interior, outerAlpha)
+    this.layer(this.agentLayer)
   }
 
   /** Filled circles as a layer, x, y, radius, alpha each, in the canvas's pixels: see DotsLayer */

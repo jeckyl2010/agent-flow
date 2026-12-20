@@ -17,6 +17,11 @@ import { glowSpecs } from '../canvas/render-cache'
 /** The painter's own fills, for draw code that runs on canvas too: present only on GlContext2D */
 export interface StripFill { fillStrip(): void }
 export interface StripPoints { fillStripPoints(xy: ArrayLike<number>, n: number, color: string): void }
+/** The agents' hexagons as the painter's instanced layer (AgentBodyLayer): false when it can't */
+export interface AgentBodies {
+  agentBodiesLayer(data: ArrayLike<number>, count: number, interior: string, outerAlpha: number): boolean
+}
+
 /** The view's background as the painter's instanced layers (see gl/layers.ts) */
 export interface BackgroundLayers {
   hexGridLayer(transform: { x: number; y: number; scale: number }, width: number, height: number, time: number, color: string): void
@@ -390,6 +395,17 @@ export class GlContext2D {
    */
   hexGridLayer(transform: { x: number; y: number; scale: number }, width: number, height: number, time: number, color: string) {
     this.p.hexGrid(transform, width, height, time, color)
+  }
+
+  /**
+   * The agents' hexagons as the painter's instanced layer, in the drawing's units: only under a
+   * transform that pans and zooms alike both ways, with no clip
+   */
+  agentBodiesLayer(data: ArrayLike<number>, count: number, interior: string, outerAlpha: number): boolean {
+    const st = this.st
+    if (st.b !== 0 || st.c !== 0 || st.a !== st.d || !(st.a > 0) || st.clip || st.alpha !== 1) return false
+    this.p.agentBodies(data, count, [st.e, st.f, st.a], interior, outerAlpha)
+    return true
   }
 
   /** Discs as the painter's instanced layer: x, y, radius, alpha each, in the canvas's pixels */
