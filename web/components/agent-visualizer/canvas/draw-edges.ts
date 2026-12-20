@@ -2,6 +2,7 @@ import { Agent, ToolCallNode, Particle, Edge, BEAM, ANIM } from '@/lib/agent-typ
 import { COLORS } from '@/lib/colors'
 import { alphaHex } from '@/lib/utils'
 import { MIN_VISIBLE_OPACITY } from '@/lib/canvas-constants'
+import type { StripFill, StripPoints } from '../gl/context2d'
 
 export function bezierPoint(t: number, p0: number, p1: number, p2: number, p3: number) {
   const mt = 1 - t
@@ -46,26 +47,6 @@ export function computeControlPoints(fromX: number, fromY: number, toX: number, 
   }
 }
 
-/** Compute bezier position and perpendicular normal at parameter t */
-function bezierNormalAt(
-  t: number,
-  fromX: number, fromY: number,
-  cp1x: number, cp1y: number,
-  cp2x: number, cp2y: number,
-  toX: number, toY: number,
-  halfW: number,
-) {
-  const x = bezierPoint(t, fromX, cp1x, cp2x, toX)
-  const y = bezierPoint(t, fromY, cp1y, cp2y, toY)
-  const dt = 0.001
-  const t0 = Math.max(0, t - dt)
-  const t1 = Math.min(1, t + dt)
-  const tx = bezierPoint(t1, fromX, cp1x, cp2x, toX) - bezierPoint(t0, fromX, cp1x, cp2x, toX)
-  const ty = bezierPoint(t1, fromY, cp1y, cp2y, toY) - bezierPoint(t0, fromY, cp1y, cp2y, toY)
-  const len = Math.sqrt(tx * tx + ty * ty) || 1
-  return { x, y, nx: (-ty / len) * halfW, ny: (tx / len) * halfW }
-}
-
 export function drawTaperedBezier(
   ctx: CanvasRenderingContext2D,
   fromX: number, fromY: number,
@@ -76,32 +57,47 @@ export function drawTaperedBezier(
   color: string, alpha: number,
 ) {
   const steps = BEAM.segments
-
-  // Build outline points along both sides of the tapered curve
-  // then fill as a single polygon (1 draw call instead of N strokes)
-  ctx.beginPath()
-
-  // Forward pass: left side
+  // The curve's points and normals, once for both sides (each was worked out twice): the normal
+  // across a short chord either side of t, half the width long, without an object for each
+  const n = steps + 1
+  if (beamX.length < n) { beamX = new Float64Array(n); beamY = new Float64Array(n); beamNX = new Float64Array(n); beamNY = new Float64Array(n); beamXY = new Float64Array(n * 4) }
   for (let i = 0; i <= steps; i++) {
     const t = i / steps
     const halfW = (startWidth + (endWidth - startWidth) * t) / 2
-    const p = bezierNormalAt(t, fromX, fromY, cp1x, cp1y, cp2x, cp2y, toX, toY, halfW)
-    if (i === 0) ctx.moveTo(p.x + p.nx, p.y + p.ny)
-    else ctx.lineTo(p.x + p.nx, p.y + p.ny)
+    const t0 = Math.max(0, t - 0.001), t1 = Math.min(1, t + 0.001)
+    const tx = bezierPoint(t1, fromX, cp1x, cp2x, toX) - bezierPoint(t0, fromX, cp1x, cp2x, toX)
+    const ty = bezierPoint(t1, fromY, cp1y, cp2y, toY) - bezierPoint(t0, fromY, cp1y, cp2y, toY)
+    const len = Math.sqrt(tx * tx + ty * ty) || 1
+    beamX[i] = bezierPoint(t, fromX, cp1x, cp2x, toX); beamY[i] = bezierPoint(t, fromY, cp1y, cp2y, toY)
+    beamNX[i] = (-ty / len) * halfW; beamNY[i] = (tx / len) * halfW
   }
 
-  // Reverse pass: right side
-  for (let i = steps; i >= 0; i--) {
-    const t = i / steps
-    const halfW = (startWidth + (endWidth - startWidth) * t) / 2
-    const p = bezierNormalAt(t, fromX, fromY, cp1x, cp1y, cp2x, cp2y, toX, toY, halfW)
-    ctx.lineTo(p.x - p.nx, p.y - p.ny)
+  // On the GPU, straight to the painter: the outline's points, left side forward, right side back
+  const direct = ctx as unknown as Partial<StripPoints>
+  if (direct.fillStripPoints) {
+    const xy = beamXY
+    for (let i = 0; i <= steps; i++) { xy[2 * i] = beamX[i] + beamNX[i]; xy[2 * i + 1] = beamY[i] + beamNY[i] }
+    for (let i = steps, o = 2 * n; i >= 0; i--, o += 2) { xy[o] = beamX[i] - beamNX[i]; xy[o + 1] = beamY[i] - beamNY[i] }
+    direct.fillStripPoints(xy, n * 2, color + alphaHex(alpha))
+    return
   }
 
+  // Both sides of the tapered curve, filled as a single polygon (1 draw call instead of N strokes):
+  // forward along the left side, back along the right
+  ctx.beginPath()
+  ctx.moveTo(beamX[0] + beamNX[0], beamY[0] + beamNY[0])
+  for (let i = 1; i <= steps; i++) ctx.lineTo(beamX[i] + beamNX[i], beamY[i] + beamNY[i])
+  for (let i = steps; i >= 0; i--) ctx.lineTo(beamX[i] - beamNX[i], beamY[i] - beamNY[i])
   ctx.closePath()
   ctx.fillStyle = color + alphaHex(alpha)
-  ctx.fill()
+  // On the GPU, a strip: its triangles listed rather than searched for
+  const strip = ctx as unknown as Partial<StripFill>
+  if (strip.fillStrip) strip.fillStrip()
+  else ctx.fill()
 }
+
+/** A beam's points and normals, reused from beam to beam */
+let beamX = new Float64Array(0), beamY = new Float64Array(0), beamNX = new Float64Array(0), beamNY = new Float64Array(0), beamXY = new Float64Array(0)
 
 /** Pre-compute active edge IDs from particles. Call once per frame, pass to drawEdges. */
 export function getActiveEdgeIds(particles: Particle[]): Set<string> {

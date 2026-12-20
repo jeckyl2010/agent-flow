@@ -10,9 +10,14 @@
  * can't be told apart (a path or text drawn into the atlas with the real shadow) and as a soft edge
  * otherwise. A clip is a convex shape, as the view's are.
  */
-import { quantize, quantizeBlur, rgba, type Painter } from './painter'
+import { quantize, quantizeBlur, rgba, stripTriangles, type Painter } from './painter'
 import { pathBounds } from './path-bounds'
 import { glowSpecs } from '../canvas/render-cache'
+
+/** The painter's own fills, for draw code that runs on canvas too: present only on GlContext2D */
+export interface StripFill { fillStrip(): void }
+export interface StripPoints { fillStripPoints(xy: ArrayLike<number>, n: number, color: string): void }
+export interface HexGridFill { hexOutlines(centers: ArrayLike<number>, alphas: ArrayLike<number>, count: number, radius: number, width: number, color: string): void }
 
 class GlGradient {
   stops: Array<[number, string]> = []
@@ -72,6 +77,9 @@ export class GlContext2D {
   /** When the path is one whole circle: drawn as a disc, round at any size */
   private circle: { x: number; y: number; r: number } | null = null
   private onlyCircle = true
+  /** When the path is one rectangle, rounded or not, under a transform that only moves and zooms:
+   *  drawn by the painter's shader, in the canvas's pixels */
+  private box: { x: number; y: number; w: number; h: number; r: number } | null = null
 
   constructor(canvas: HTMLCanvasElement, private p: Painter, private dpr: () => number) {
     this.canvas = canvas
@@ -153,6 +161,8 @@ export class GlContext2D {
   // ── Paths ───────────────────────────────────────────────────────────────────
 
   beginPath() {
+    this.lazy = null
+    this.box = null
     this.subs = []
     this.closedSubs = []
     this.cur = null
@@ -166,7 +176,9 @@ export class GlContext2D {
   }
 
   moveTo(x: number, y: number) {
+    this.realize()
     this.onlyCircle = false
+    this.box = null
     this.cur = []
     this.subs.push(this.cur)
     this.closedSubs.push(false)
@@ -174,12 +186,15 @@ export class GlContext2D {
   }
 
   lineTo(x: number, y: number) {
+    this.realize()
     this.onlyCircle = false
+    this.box = null
     if (!this.cur) { this.moveTo(x, y); return }
     this.point(x, y)
   }
 
   closePath() {
+    this.realize()
     if (!this.cur) return
     this.closedSubs[this.closedSubs.length - 1] = true
     this.cur = null
@@ -187,23 +202,31 @@ export class GlContext2D {
 
   arc(x: number, y: number, r: number, a0: number, a1: number, ccw = false) {
     if (!(r >= 0)) return
+    this.realize()
+    this.box = null
     const TAU = Math.PI * 2
     let sweep: number
     if (!ccw) sweep = a1 - a0 >= TAU ? TAU : ((((a1 - a0) % TAU) + TAU) % TAU)
     else sweep = a0 - a1 >= TAU ? -TAU : -((((a0 - a1) % TAU) + TAU) % TAU)
     const whole = Math.abs(sweep) >= TAU - 1e-9
-    const zoom = this.zoom
-    const n = Math.max(6, Math.min(160, Math.ceil(Math.abs(sweep) * Math.sqrt(Math.max(1, r * zoom)) * 1.6)))
-    // A whole circle and nothing else: the path may be drawn as a disc
+    // A whole circle and nothing else: the path may be drawn as a disc, and its points are only
+    // worked out if something needs them (a stroke, a clip, more of the path)
     const s = this.st
     const round = Math.abs(s.a - s.d) < 1e-6 && Math.abs(s.b) < 1e-9 && Math.abs(s.c) < 1e-9
     if (whole && this.subs.length === 0 && this.onlyCircle && round) {
-      this.circle = { x: s.a * x + s.e, y: s.d * y + s.f, r: r * zoom }
-    } else {
-      this.onlyCircle = false
-      this.circle = null
+      this.circle = { x: s.a * x + s.e, y: s.d * y + s.f, r: r * this.zoom }
+      this.later(() => this.arcPoints(x, y, r, a0, sweep, true))
+      return
     }
-    const keep = this.onlyCircle
+    this.onlyCircle = false
+    this.circle = null
+    this.arcPoints(x, y, r, a0, sweep, whole)
+  }
+
+  /** An arc's points, flattened at the transform's zoom, joined to the path */
+  private arcPoints(x: number, y: number, r: number, a0: number, sweep: number, whole: boolean) {
+    const n = Math.max(6, Math.min(160, Math.ceil(Math.abs(sweep) * Math.sqrt(Math.max(1, r * this.zoom)) * 1.6)))
+    const keep = this.onlyCircle, circle = this.circle
     for (let i = 0; i <= n; i++) {
       // A whole circle's last point is its first
       if (whole && i === n) break
@@ -214,10 +237,46 @@ export class GlContext2D {
     }
     if (whole) this.closedSubs[this.closedSubs.length - 1] = true
     this.onlyCircle = keep
+    this.circle = circle
+  }
+
+  /**
+   * A shape whose points may never be needed (a circle drawn as a disc, a rounded rectangle the
+   * shader draws): kept as the call that makes them, with the transform it was made under
+   */
+  private lazy: { a: number; b: number; c: number; d: number; e: number; f: number; run: () => void } | null = null
+
+  private later(run: () => void) {
+    const s = this.st
+    this.lazy = { a: s.a, b: s.b, c: s.c, d: s.d, e: s.e, f: s.f, run }
+  }
+
+  /** The lazy shape's points, now: under the transform it was made under, its own flags kept */
+  private realize() {
+    const l = this.lazy
+    if (!l) return
+    this.lazy = null
+    const s = this.st
+    const { a, b, c, d, e, f } = s
+    const { box, circle, onlyCircle } = this
+    s.a = l.a; s.b = l.b; s.c = l.c; s.d = l.d; s.e = l.e; s.f = l.f
+    l.run()
+    s.a = a; s.b = b; s.c = c; s.d = d; s.e = e; s.f = f
+    this.box = box; this.circle = circle; this.onlyCircle = onlyCircle
   }
 
   rect(x: number, y: number, w: number, h: number) {
+    this.realize()
     this.moveTo(x, y); this.lineTo(x + w, y); this.lineTo(x + w, y + h); this.lineTo(x, y + h); this.closePath()
+    // A plain rectangle stays a polygon: four corners, as cheap to fill, and a flat shader
+    this.box = null
+  }
+
+  /** A rectangle in the canvas's pixels, when the transform only moves and zooms it */
+  private boxOf(x: number, y: number, w: number, h: number, r: number) {
+    const s = this.st
+    if (s.b !== 0 || s.c !== 0 || !(s.a > 0) || Math.abs(s.a - s.d) > 1e-9 || !(w > 0) || !(h > 0)) return null
+    return { x: s.a * x + s.e, y: s.d * y + s.f, w: w * s.a, h: h * s.a, r: r * s.a }
   }
 
   roundRect(x: number, y: number, w: number, h: number, radii?: number | DOMPointInit | Array<number | DOMPointInit>) {
@@ -225,6 +284,23 @@ export class GlContext2D {
     let r = typeof first === 'number' ? first : first?.x ?? 0
     r = Math.max(0, Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2))
     if (r === 0) { this.rect(x, y, w, h); return }
+    this.realize()
+    const lone = this.subs.length === 0
+    // Alone, under a transform that only moves and zooms: the shader draws it, and its points are
+    // only worked out if something needs them
+    const box = lone ? this.boxOf(x, y, w, h, r) : null
+    if (box) {
+      this.onlyCircle = false; this.circle = null
+      this.later(() => this.roundRectPoints(x, y, w, h, r))
+      this.box = box
+      return
+    }
+    this.roundRectPoints(x, y, w, h, r)
+    this.box = null
+  }
+
+  /** A rounded rectangle's points: each corner six chords */
+  private roundRectPoints(x: number, y: number, w: number, h: number, r: number) {
     const corner = (cx: number, cy: number, from: number) => {
       for (let i = 0; i <= 6; i++) {
         const t = from + (Math.PI / 2) * (i / 6)
@@ -242,6 +318,7 @@ export class GlContext2D {
   }
 
   quadraticCurveTo(cx: number, cy: number, x: number, y: number) {
+    this.realize()
     if (!this.cur) { this.moveTo(cx, cy) }
     // From the current point, in the path's own units: back through the transform
     const s = this.st, det = s.a * s.d - s.b * s.c
@@ -257,14 +334,92 @@ export class GlContext2D {
 
   fill(path?: Path2D | CanvasFillRule) {
     if (path instanceof Path2D) { this.fillPath2D(path); return }
-    this.fillShape(this.subs, this.onlyCircle ? this.circle : null)
+    // A disc or the shader's rectangle needs no points, unless clipped, shadowed or a gradient
+    const st = this.st
+    if (st.clip || typeof st.fill !== 'string' || st.shadowBlur > 0 || st.shadowX !== 0 || st.shadowY !== 0 || !(this.circle || this.box)) this.realize()
+    this.fillShape(this.subs, this.onlyCircle ? this.circle : null, undefined, this.box)
   }
+
+  /**
+   * Fills the path as fill() does, when it's one strip: an even number of points, its first half one
+   * side and its second half the other walked back (a tapered beam). Its triangles are listed, not
+   * searched for. Not part of canvas: callers check for it (StripFill)
+   */
+  fillStrip() {
+    this.realize()
+    const sub = this.subs[0]
+    if (this.subs.length !== 1 || sub.length < 8 || (sub.length / 2) % 2) { this.fill(); return }
+    this.fillShape(this.subs, null, stripTriangles(sub.length / 2))
+  }
+
+  /**
+   * A strip filled in `color` as fillStrip() fills one, its n points given in the drawing's units:
+   * no path built. Not part of canvas: callers check for it (StripPoints)
+   */
+  fillStripPoints(xy: ArrayLike<number>, n: number, color: string) {
+    const st = this.st
+    if (st.clip || st.shadowBlur > 0 || st.shadowX !== 0 || st.shadowY !== 0 || n < 4 || n % 2) {
+      this.beginPath()
+      for (let i = 0; i < n; i++) i === 0 ? this.moveTo(xy[0], xy[1]) : this.lineTo(xy[2 * i], xy[2 * i + 1])
+      this.closePath()
+      this.fillStyle = color
+      this.fillStrip()
+      return
+    }
+    const [r, g, b, ca] = rgba(color)
+    const a = ca * st.alpha
+    if (a <= 0.001) return
+    if (this.stripBuf.length < n * 2) this.stripBuf = new Float64Array(n * 4)
+    const out = this.stripBuf
+    for (let i = 0; i < n; i++) {
+      const x = xy[2 * i], y = xy[2 * i + 1]
+      out[2 * i] = st.a * x + st.c * y + st.e; out[2 * i + 1] = st.b * x + st.d * y + st.f
+    }
+    this.p.polygon(out, n, r, g, b, a, null, false, stripTriangles(n))
+  }
+  private stripBuf = new Float64Array(0)
+
+  /**
+   * Hexagons' outlines, as stroking each one's path would draw them, with no path built: centers in
+   * the drawing's units, under the transform (which only moves and zooms the grid). Not part of
+   * canvas: callers check for it (HexGridFill)
+   */
+  hexOutlines(centers: ArrayLike<number>, alphas: ArrayLike<number>, count: number, radius: number, width: number, color: string) {
+    const s = this.st
+    if (s.b !== 0 || s.c !== 0 || Math.abs(s.a - s.d) > 1e-9) {
+      // Turned or stretched: as paths
+      for (let h = 0; h < count; h++) {
+        this.beginPath()
+        for (let k = 0; k < 6; k++) {
+          const t = (Math.PI / 3) * k - Math.PI / 2
+          const x = centers[2 * h] + radius * Math.cos(t), y = centers[2 * h + 1] + radius * Math.sin(t)
+          if (k === 0) this.moveTo(x, y); else this.lineTo(x, y)
+        }
+        this.closePath()
+        const alpha = this.st.alpha
+        this.st.alpha = alpha * alphas[h]
+        this.strokeStyle = color; this.lineWidth = width
+        this.stroke()
+        this.st.alpha = alpha
+      }
+      return
+    }
+    const n = count * 2
+    if (this.hexBuf.length < n) this.hexBuf = new Float64Array(n * 2)
+    const buf = this.hexBuf
+    for (let i = 0; i < n; i += 2) { buf[i] = s.a * centers[i] + s.e; buf[i + 1] = s.d * centers[i + 1] + s.f }
+    const alphaBuf = this.hexAlpha.length >= count ? this.hexAlpha : (this.hexAlpha = new Float64Array(count * 2))
+    for (let h = 0; h < count; h++) alphaBuf[h] = alphas[h] * s.alpha
+    this.p.hexOutlines(buf, alphaBuf, count, radius * s.a, width * s.a, color)
+  }
+  private hexBuf = new Float64Array(0)
+  private hexAlpha = new Float64Array(0)
 
   fillRect(x: number, y: number, w: number, h: number) {
     const { subs, closedSubs, cur, circle, onlyCircle } = this
     this.beginPath()
     this.rect(x, y, w, h)
-    this.fillShape(this.subs, null)
+    this.fillShape(this.subs, null, undefined, this.box)
     Object.assign(this, { subs, closedSubs, cur, circle, onlyCircle })
   }
 
@@ -279,7 +434,7 @@ export class GlContext2D {
   /** The frame is cleared by the painter as it begins */
   clearRect() {}
 
-  private fillShape(subs: number[][], circle: { x: number; y: number; r: number } | null) {
+  private fillShape(subs: number[][], circle: { x: number; y: number; r: number } | null, known?: ArrayLike<number>, box?: { x: number; y: number; w: number; h: number; r: number } | null) {
     const st = this.st, style = st.fill
     if (style instanceof GlGradient) { this.fillGradient(subs, style); return }
     const [r, g, b, ca] = rgba(style)
@@ -287,9 +442,11 @@ export class GlContext2D {
     if (a <= 0.001) return
     this.shadowUnder(subs, circle, a)
     if (circle && !st.clip) { this.p.disc(circle.x, circle.y, circle.r, style, st.alpha, false); return }
+    if (box && !st.clip) { this.p.roundRectFill(box.x, box.y, box.w, box.h, box.r, style, st.alpha); return }
     for (const sub of subs) {
+      // A clip makes another shape: its triangles found again
       const poly = st.clip ? clipConvex(sub, st.clip) : sub
-      if (poly.length >= 6) this.p.polygon(poly, poly.length / 2, r, g, b, a, null, false)
+      if (poly.length >= 6) this.p.polygon(poly, poly.length / 2, r, g, b, a, null, false, st.clip ? undefined : known)
     }
   }
 
@@ -400,12 +557,19 @@ export class GlContext2D {
 
   stroke() {
     const st = this.st
+    const box = this.box
     if (typeof st.stroke !== 'string') return
     const [, , , ca] = rgba(st.stroke)
     if (ca * st.alpha <= 0.001) return
     const width = st.lineWidth * this.zoom
     const dpr = this.dpr()
     const shadow = st.shadowBlur > 0 ? rgba(st.shadowColor) : null
+    // One rectangle, no dashes or shadow: the painter's shader draws its outline
+    if (box && !st.dash.length && !(shadow && shadow[3] > 0)) {
+      this.p.roundRectStroke(box.x, box.y, box.w, box.h, box.r, width, st.stroke, st.alpha)
+      return
+    }
+    this.realize()
     for (let k = 0; k < this.subs.length; k++) {
       const sub = this.subs[k]
       if (sub.length < 4) continue
@@ -435,6 +599,7 @@ export class GlContext2D {
 
   /** Clips to the path's first shape, which the view's clips are: convex */
   clip() {
+    this.realize()
     const sub = this.subs.find(s => s.length >= 6)
     if (!sub) return
     this.st.clip = this.st.clip ? clipConvex(sub, this.st.clip) : [...sub]
