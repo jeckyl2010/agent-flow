@@ -7,6 +7,8 @@ import { alphaHex, formatTokens } from '@/lib/utils'
 import { truncateText, drawHexagon, CLAUDE_SPARK_D, OPENAI_LOGO_D, OPENAI_LOGO_VIEWBOX } from './draw-misc'
 import { getAgentGlowSprite } from './render-cache'
 import { pathBounds } from '../gl/path-bounds'
+import { rgba } from '../gl/painter'
+import type { AgentBodies } from '../gl/context2d'
 
 let _claudeSparkPath: Path2D | null = null
 export function getClaudeSparkPath() {
@@ -196,12 +198,16 @@ function drawDepthShadow(ctx: CanvasRenderingContext2D, agent: Agent, r: number)
   ctx.restore()
 }
 
-function drawAgentGlow(ctx: CanvasRenderingContext2D, agent: Agent, r: number, color: string, isHovered: boolean, isSelected: boolean, isWaiting: boolean) {
+function drawGlowSprite(ctx: CanvasRenderingContext2D, agent: Agent, r: number, color: string, isHovered: boolean, isSelected: boolean, isWaiting: boolean) {
   const glowR = r + AGENT_DRAW.glowPadding
   const glowAlpha = isHovered || isSelected ? 0.35 : isWaiting ? 0.3 : agent.state === 'thinking' ? 0.2 : 0.1
   // Pre-rendered glow sprite instead of per-frame gradient creation
   const sprite = getAgentGlowSprite(color, Math.round(r * 0.5), Math.ceil(glowR), alphaHex(glowAlpha))
   ctx.drawImage(sprite, agent.x - Math.ceil(glowR), agent.y - Math.ceil(glowR))
+}
+
+function drawAgentGlow(ctx: CanvasRenderingContext2D, agent: Agent, r: number, color: string, isHovered: boolean, isSelected: boolean, isWaiting: boolean) {
+  drawGlowSprite(ctx, agent, r, color, isHovered, isSelected, isWaiting)
 
   // Ambient outer hex ring
   drawHexagon(ctx, agent.x, agent.y, r + AGENT_DRAW.outerRingOffset)
@@ -343,6 +349,53 @@ function drawStatsOverlay(ctx: CanvasRenderingContext2D, agent: Agent, r: number
   ctx.fillText(`${agent.toolCalls} tools \u00B7 ${agent.timeAlive.toFixed(1)}s`, agent.x, sy + STATS_OVERLAY.textPaddingY)
 }
 
+/** An agent's look this frame: what each of drawAgents' steps needs */
+interface AgentFrame { id: string; agent: Agent; r: number; color: string; isHovered: boolean; isSelected: boolean; isWaiting: boolean }
+
+function agentFrame(id: string, agent: Agent, selectedAgentId: string | null, hoveredAgentId: string | null, time: number): AgentFrame {
+  const radius = agent.isMain ? NODE.radiusMain : NODE.radiusSub
+  const isWaiting = agent.state === 'waiting_permission'
+  const breathe = isWaiting
+    ? Math.sin(time * AGENT_DRAW.waitingBreatheSpeed) * AGENT_DRAW.waitingBreatheAmp + 1
+    : agent.state === 'thinking'
+    ? Math.sin(time * ANIM.breathe.thinkingSpeed) * ANIM.breathe.thinkingAmp + 1
+    : agent.state === 'idle' ? Math.sin(time * ANIM.breathe.idleSpeed) * ANIM.breathe.idleAmp + 1 : 1
+  return {
+    id, agent, r: radius * breathe * agent.scale, color: getStateColor(agent.state),
+    isHovered: id === hoveredAgentId, isSelected: id === selectedAgentId, isWaiting,
+  }
+}
+
+/** What follows the body: icon, orbits, ripples, label, context, stats */
+function drawAgentFront(ctx: CanvasRenderingContext2D, f: AgentFrame, showStats: boolean, time: number) {
+  const { agent, r, color, isHovered, isWaiting } = f
+  drawCenterIcon(ctx, agent, r, color, isWaiting)
+  if (agent.state === 'thinking') drawOrbitingParticles(ctx, agent, r, color, time)
+  if (isWaiting) drawWaitingRipples(ctx, agent, r, color, time)
+  drawAgentLabel(ctx, agent, r, isHovered)
+  // Context composition — ring for main agent, bar for sub-agents
+  if (agent.state !== 'complete' || agent.opacity > 0.5) {
+    if (agent.isMain) drawContextRing(ctx, agent, r, time)
+    drawContextComposition(ctx, agent, r)
+  }
+  if (showStats && agent.state !== 'complete') drawStatsOverlay(ctx, agent, r)
+}
+
+/**
+ * The box an agent draws in, all its parts: glow, ripples, label, context bar, stats. Generous: two
+ * agents' boxes apart means neither draws over the other
+ */
+function agentBox(f: AgentFrame): [number, number, number, number] {
+  const { agent, r } = f
+  const barW = Math.max(CONTEXT_BAR.minWidth, r * CONTEXT_BAR.widthMultiplier)
+  const half = Math.max(r + AGENT_DRAW.rippleInnerOffset + AGENT_DRAW.rippleMaxExpand, r * AGENT_DRAW.labelWidthMultiplier / 2, barW / 2 + 4, STATS_OVERLAY.boxWidth / 2) + 8
+  return [agent.x - half, agent.y - half - STATS_OVERLAY.yOffset - STATS_OVERLAY.boxHeight, agent.x + half, agent.y + half + 40]
+}
+
+/** The bodies' instances, reused from frame to frame */
+let bodyData = new Float64Array(0)
+const ringDash = { complete: [4, 4], waiting: [6, 4] } as const
+
 export function drawAgents(
   ctx: CanvasRenderingContext2D,
   agents: Map<string, Agent>,
@@ -351,53 +404,68 @@ export function drawAgents(
   showStats: boolean,
   time: number,
 ) {
-  for (const [id, agent] of agents) {
-    const radius = agent.isMain ? NODE.radiusMain : NODE.radiusSub
-    const color = getStateColor(agent.state)
-    const isHovered = id === hoveredAgentId
-    const isSelected = id === selectedAgentId
-
-    const isWaiting = agent.state === 'waiting_permission'
-
-    const breathe = isWaiting
-      ? Math.sin(time * AGENT_DRAW.waitingBreatheSpeed) * AGENT_DRAW.waitingBreatheAmp + 1
-      : agent.state === 'thinking'
-      ? Math.sin(time * ANIM.breathe.thinkingSpeed) * ANIM.breathe.thinkingAmp + 1
-      : agent.state === 'idle' ? Math.sin(time * ANIM.breathe.idleSpeed) * ANIM.breathe.idleAmp + 1 : 1
-
-    const r = radius * breathe * agent.scale
-
+  const frames: AgentFrame[] = []
+  for (const [id, agent] of agents) frames.push(agentFrame(id, agent, selectedAgentId, hoveredAgentId, time))
+  const gpu = ctx as unknown as Partial<AgentBodies>
+  if (gpu.agentBodiesLayer && frames.length > 0 && apart(frames)) {
+    // No agent draws over another, so the order across agents doesn't show: each step for all of
+    // them, the hexagons in one draw on the GPU
+    if (bodyData.length < frames.length * 16) bodyData = new Float64Array(frames.length * 16)
+    for (let i = 0; i < frames.length; i++) {
+      const { agent, r, color, isHovered, isSelected, isWaiting } = frames[i]
+      const [cr, cg, cb] = rgba(color)
+      const complete = agent.state === 'complete'
+      const scanSpeed = agent.state === 'thinking' || isHovered || isWaiting ? ANIM.scanline.thinking : ANIM.scanline.normal
+      const o = i * 16
+      bodyData[o] = agent.x; bodyData[o + 1] = agent.y; bodyData[o + 2] = r; bodyData[o + 3] = agent.opacity
+      bodyData[o + 4] = cr; bodyData[o + 5] = cg; bodyData[o + 6] = cb; bodyData[o + 7] = complete ? 0x60 / 255 : 1
+      bodyData[o + 8] = isWaiting ? 2.5 : (isSelected || isHovered) ? 2.5 : 2
+      const dash = complete ? ringDash.complete : isWaiting ? ringDash.waiting : null
+      bodyData[o + 9] = dash ? dash[0] : 0; bodyData[o + 10] = dash ? dash[1] : 0
+      bodyData[o + 11] = isWaiting && !complete ? -time * AGENT_DRAW.waitingDashSpeed : 0
+      // The scanline, in the agent's own units from its center
+      bodyData[o + 12] = -r + ((time * scanSpeed) % (r * 2)); bodyData[o + 13] = AGENT_DRAW.scanlineHalfH
+      bodyData[o + 14] = (isHovered ? 0x35 : 0x20) / 255; bodyData[o + 15] = r + AGENT_DRAW.outerRingOffset
+    }
+    for (const f of frames) {
+      ctx.save()
+      ctx.globalAlpha = f.agent.opacity
+      drawDepthShadow(ctx, f.agent, f.r)
+      drawGlowSprite(ctx, f.agent, f.r, f.color, f.isHovered, f.isSelected, f.isWaiting)
+      ctx.restore()
+    }
+    if (gpu.agentBodiesLayer(bodyData, frames.length, COLORS.nodeInterior, 0x25 / 255)) {
+      for (const f of frames) {
+        ctx.save()
+        ctx.globalAlpha = f.agent.opacity
+        drawAgentFront(ctx, f, showStats, time)
+        ctx.restore()
+      }
+      return
+    }
+  }
+  for (const f of frames) {
+    const { agent, r, color, isHovered, isSelected, isWaiting } = f
     ctx.save()
     ctx.globalAlpha = agent.opacity
-
     drawDepthShadow(ctx, agent, r)
     drawAgentGlow(ctx, agent, r, color, isHovered, isSelected, isWaiting)
     drawScanline(ctx, agent, r, color, isHovered, isWaiting, time)
     drawStateRing(ctx, agent, r, color, isHovered, isSelected, isWaiting, time)
-    drawCenterIcon(ctx, agent, r, color, isWaiting)
-
-    if (agent.state === 'thinking') {
-      drawOrbitingParticles(ctx, agent, r, color, time)
-    }
-
-    if (isWaiting) {
-      drawWaitingRipples(ctx, agent, r, color, time)
-    }
-
-    drawAgentLabel(ctx, agent, r, isHovered)
-
-    // Context composition — ring for main agent, bar for sub-agents
-    if (agent.state !== 'complete' || agent.opacity > 0.5) {
-      if (agent.isMain) {
-        drawContextRing(ctx, agent, r, time)
-      }
-      drawContextComposition(ctx, agent, r)
-    }
-
-    if (showStats && agent.state !== 'complete') {
-      drawStatsOverlay(ctx, agent, r)
-    }
-
+    drawAgentFront(ctx, f, showStats, time)
     ctx.restore()
   }
+}
+
+/** No two agents' boxes meet */
+function apart(frames: AgentFrame[]): boolean {
+  const boxes = frames.map(agentBox)
+  for (let i = 0; i < boxes.length; i++) {
+    const a = boxes[i]
+    for (let j = i + 1; j < boxes.length; j++) {
+      const b = boxes[j]
+      if (a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]) return false
+    }
+  }
+  return true
 }

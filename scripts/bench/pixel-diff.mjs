@@ -126,11 +126,11 @@ async function main() {
       const w = ia.width, h = ia.height
       const read = im => { const c = new OffscreenCanvas(w, h); const g = c.getContext('2d'); g.drawImage(im, 0, 0); return g.getImageData(0, 0, w, h).data }
       const da = read(ia), db = read(ib)
-      let max = 0, sum = 0, over2 = 0, over8 = 0, over32 = 0
+      let max = 0, maxAt = 0, sum = 0, over2 = 0, over8 = 0, over32 = 0
       const diff = new OffscreenCanvas(w, h), dg = diff.getContext('2d'), img = dg.createImageData(w, h)
       for (let p = 0; p < da.length; p += 4) {
         const d = Math.max(Math.abs(da[p] - db[p]), Math.abs(da[p + 1] - db[p + 1]), Math.abs(da[p + 2] - db[p + 2]))
-        if (d > max) max = d
+        if (d > max) { max = d; maxAt = p / 4 }
         sum += d
         if (d > 2) over2++
         if (d > 8) over8++
@@ -143,7 +143,7 @@ async function main() {
       const buf = new Uint8Array(await blob.arrayBuffer())
       let bin = ''; for (let k = 0; k < buf.length; k += 8192) bin += String.fromCharCode(...buf.subarray(k, k + 8192))
       const n = da.length / 4
-      return { w, h, maxDiff: max, meanDiff: +(sum / n).toFixed(4), pctOver2: +(over2 / n * 100).toFixed(3), pctOver8: +(over8 / n * 100).toFixed(3), pctOver32: +(over32 / n * 100).toFixed(3), png: btoa(bin) }
+      return { w, h, maxDiff: max, maxAt: [maxAt % w, Math.floor(maxAt / w)], meanDiff: +(sum / n).toFixed(4), pctOver2: +(over2 / n * 100).toFixed(3), pctOver8: +(over8 / n * 100).toFixed(3), pctOver32: +(over32 / n * 100).toFixed(3), png: btoa(bin) }
     }).toString() + ')(' + JSON.stringify(a[i]) + ',' + JSON.stringify(b[i]) + ')'
     const r = (await page.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })).result.value
     if (OUT) {

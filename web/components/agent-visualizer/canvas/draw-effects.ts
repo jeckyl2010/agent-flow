@@ -2,6 +2,61 @@ import { COLORS } from '@/lib/colors'
 import { SPAWN_FX, COMPLETE_FX } from '@/lib/canvas-constants'
 import { drawHexagon } from './draw-misc'
 import { alphaHex } from '@/lib/utils'
+import { ShapeBatch, alpha255 } from './shape-batch'
+
+const batch = new ShapeBatch()
+
+/** The effects as GPU shapes, in order: false when the context can't take them */
+function drawEffectsShapes(ctx: CanvasRenderingContext2D, effects: VisualEffect[]): boolean {
+  if (!batch.begin(ctx)) return false
+  for (const fx of effects) {
+    const progress = fx.age / fx.duration
+    switch (fx.type) {
+      case 'spawn': {
+        const ringRadius = SPAWN_FX.ringStart + progress * SPAWN_FX.ringExpand
+        const alpha = (1 - progress) * SPAWN_FX.maxAlpha
+        if (progress < SPAWN_FX.flashThreshold) {
+          const flashAlpha = (1 - progress / SPAWN_FX.flashThreshold) * SPAWN_FX.flashAlpha
+          batch.disc(fx.x, fx.y, SPAWN_FX.flashBaseRadius * (1 - progress / SPAWN_FX.flashThreshold) + SPAWN_FX.flashMinRadius, COLORS.holoHot, alpha255(flashAlpha))
+        }
+        // globalAlpha is the ring's and the particles' alpha from here on
+        batch.hexRing(fx.x, fx.y, ringRadius, 2 * (1 - progress), fx.color, alpha)
+        for (let i = 0; i < SPAWN_FX.particleCount; i++) {
+          const a = (i / SPAWN_FX.particleCount) * Math.PI * 2
+          const d = ringRadius * 0.8 + progress * 20
+          batch.disc(fx.x + Math.cos(a) * d, fx.y + Math.sin(a) * d, SPAWN_FX.particleSize * (1 - progress), fx.color, alpha255(alpha * (200 / 255)) * alpha)
+        }
+        break
+      }
+      case 'complete': {
+        const ringRadius = COMPLETE_FX.ringStart + progress * COMPLETE_FX.ringExpand
+        const alpha = (1 - progress) * COMPLETE_FX.maxAlpha
+        if (progress < COMPLETE_FX.flashThreshold) {
+          const flashAlpha = (1 - progress / COMPLETE_FX.flashThreshold) * COMPLETE_FX.flashAlpha
+          batch.radial(fx.x, fx.y, 0, COMPLETE_FX.flashRadius, COLORS.holoHot, alpha255(flashAlpha), 0, 0, 1)
+        }
+        batch.arc(fx.x, fx.y, ringRadius, COMPLETE_FX.lineWidthMax * (1 - progress), 0, Math.PI * 2, fx.color, alpha)
+        batch.radial(fx.x, fx.y, ringRadius - COMPLETE_FX.glowInner, ringRadius + COMPLETE_FX.glowOuter, fx.color, 0, alpha255(alpha * (100 / 255)), 0, 0.5, alpha)
+        break
+      }
+      case 'shatter': {
+        if (!fx.particles) break
+        const alpha = (1 - progress) * 0.8
+        for (const p of fx.particles) {
+          const dist = p.speed * fx.age
+          const px = fx.x + Math.cos(p.angle) * dist
+          const py = fx.y + Math.sin(p.angle) * dist
+          const size = p.size * (1 - progress * 0.7)
+          batch.disc(px, py, size, fx.color, alpha)
+          batch.radial(px, py, 0, size * 3, fx.color, 0x40 / 255, 0, 0, 1, alpha)
+        }
+        break
+      }
+    }
+  }
+  batch.flush()
+  return true
+}
 
 export interface VisualEffect {
   type: 'spawn' | 'complete' | 'shatter'
@@ -14,6 +69,7 @@ export interface VisualEffect {
 }
 
 export function drawEffects(ctx: CanvasRenderingContext2D, effects: VisualEffect[]) {
+  if (drawEffectsShapes(ctx, effects)) return
   for (const fx of effects) {
     const progress = fx.age / fx.duration
     ctx.save()

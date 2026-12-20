@@ -6,6 +6,8 @@
  *
  * For each scenario it reports, over the measured window (after a warm-up):
  *   - CPU: the renderer's and the GPU process's CPU time, as % of one core (SystemInfo.getProcessInfo)
+ *   - Work: their instructions and cycles retired and energy (rusage.c): CPU time grows when macOS
+ *     slows a core down or moves a thread to an efficiency core, these don't
  *   - main-thread script and task time (Performance.getMetrics)
  *   - frames drawn and the draw time of a frame (window.__afBench, set by the canvas under ?bench)
  *   - memory: JS heap used, and the resident size of the renderer and GPU processes (ps)
@@ -122,6 +124,7 @@ async function main() {
     const glInfo = await evalJs(`(() => { const c = document.createElement('canvas').getContext('webgl2'); if (!c) return 'none'; const e = c.getExtension('WEBGL_debug_renderer_info'); return e ? c.getParameter(e.UNMASKED_RENDERER_WEBGL) : c.getParameter(c.RENDERER) })()`)
 
     const procs0 = (await browser.send('SystemInfo.getProcessInfo')).processInfo
+    const work0 = work(procs0.map(p => p.id))
     const m0 = Object.fromEntries((await page.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]))
     await evalJs('window.__afBench && window.__afBench.reset()')
     const gpuPid = procs0.find(p => p.type === 'GPU')?.id
@@ -136,6 +139,7 @@ async function main() {
     }
     const wall = (Date.now() - t0) / 1000
     const procs1 = (await browser.send('SystemInfo.getProcessInfo')).processInfo
+    const work1 = work(procs0.map(p => p.id))
     const gpu1 = gpuPid ? gpuNs(gpuPid) : NaN
     const m1 = Object.fromEntries((await page.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]))
     const frames = await evalJs('window.__afBench ? window.__afBench.read() : null')
@@ -161,8 +165,23 @@ async function main() {
         const seen = new Set()
         for (let id = profile.samples[i]; id !== undefined; id = parent.get(id)) {
           const name = byId.get(id).callFrame.functionName
-          if (/^(draw|update|animate|detect|end$|begin$|uploadAtlas|bloom)/.test(name) && !seen.has(name)) { seen.add(name); incl.set(name, (incl.get(name) ?? 0) + (dt[i] ?? 0)) }
+          if (INCL.test(name) && !seen.has(name)) { seen.add(name); incl.set(name, (incl.get(name) ?? 0) + (dt[i] ?? 0)) }
         }
+      }
+      // AF_CALLERS=name: that function's time by the nearest draw* function above it
+      if (process.env.AF_CALLERS) {
+        const by = new Map()
+        for (let i = 0; i < profile.samples.length; i++) {
+          let hit = false, who = '(none)'
+          for (let id = profile.samples[i]; id !== undefined; id = parent.get(id)) {
+            const name = byId.get(id).callFrame.functionName
+            if (!hit && name === process.env.AF_CALLERS) hit = true
+            else if (hit && /^draw/.test(name)) { who = name; break }
+          }
+          if (hit) by.set(who, (by.get(who) ?? 0) + (dt[i] ?? 0))
+        }
+        incl.set('— callers of ' + process.env.AF_CALLERS + ' —', 0)
+        for (const [k, us] of by) incl.set('  ' + k, us)
       }
       inclusive = [...incl].toSorted((a, b) => b[1] - a[1]).slice(0, 30).map(([k, us]) => `${(us / wall / 1000).toFixed(2).padStart(6)} ms/s  ${k}`)
     }
@@ -184,6 +203,9 @@ async function main() {
       heapMB: +(m1.JSHeapUsedSize / 1048576).toFixed(1),
       rssRendererMB: avgMB(pageProc),
       rssGpuMB: avgMB(gpu),
+      // Work that doesn't depend on clock speed or core type: instructions and cycles retired (millions
+      // a second), energy (milliwatts), for the page's renderer and the GPU process
+      ...workRates(work0, work1, wall, pageProc?.id, gpu?.id),
       ...(frames ? (KEYS ? frames : { ...frames, spriteKeys: undefined }) : {}),
       ...(hot ? { hot, inclusive } : {}),
     })
@@ -192,6 +214,30 @@ async function main() {
   }
   console.log(JSON.stringify(results, null, 2))
   browser.close()
+}
+
+/** Which functions --profile adds up inclusively: AF_INCL, a regular expression, or the draw functions */
+const INCL = new RegExp(process.env.AF_INCL || '^(draw|update|animate|detect|end$|begin$|uploadAtlas|bloom)')
+
+/** The kernel's per-process accounting (rusage.c, built once next to the profile): pid → counters */
+let rusageBin
+function work(pids) {
+  try {
+    if (!rusageBin) {
+      rusageBin = join(tmpdir(), 'af-bench-rusage')
+      execFileSync('cc', ['-O2', '-o', rusageBin, new URL('./rusage.c', import.meta.url).pathname])
+    }
+    const out = execFileSync(rusageBin, pids.map(String)).toString()
+    return new Map(out.trim().split('\n').map(l => l.split(' ')).filter(f => f.length === 6).map(([pid, u, s, ins, cyc, nj]) => [Number(pid), { cpu: Number(u) + Number(s), ins: Number(ins), cyc: Number(cyc), nj: Number(nj) }]))
+  } catch { return new Map() }
+}
+function workRates(w0, w1, wall, rendererPid, gpuPid) {
+  const rate = (pid, k, scale) => { const a = w0.get(pid), b = w1.get(pid); return a && b ? +((b[k] - a[k]) / wall / scale).toFixed(1) : null }
+  return {
+    insRendererM: rate(rendererPid, 'ins', 1e6), insGpuM: rate(gpuPid, 'ins', 1e6),
+    cycRendererM: rate(rendererPid, 'cyc', 1e6), cycGpuM: rate(gpuPid, 'cyc', 1e6),
+    mWRenderer: rate(rendererPid, 'nj', 1e6), mWGpu: rate(gpuPid, 'nj', 1e6),
+  }
 }
 
 main().catch(e => { console.error(e); process.exitCode = 1 }).finally(() => {

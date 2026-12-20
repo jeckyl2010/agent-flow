@@ -13,6 +13,7 @@
  */
 import { VERTEX as FULLSCREEN, blurShader } from '../gl-bloom'
 import { benchProbe } from '@/lib/bench-probe'
+import { bindVao, unbind, useProgram, AgentBodyLayer, BackdropLayer, BeamLayer, CardLayer, ShapeLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
 
 const VERTEX = `#version 300 es
 uniform vec2 res;
@@ -94,14 +95,6 @@ void main() {
       cover = abs(d) > hw + px ? 0.0 : clamp((hw - abs(d)) * dpr + 0.5, 0.0, 1.0);
     }
   }
-  else if (vMode == 5) {
-    // The view's backdrop, as its CSS draws it: an ellipse, shape.xy across it, 1 at its edge
-    float t = length(vShape.xy);
-    vec3 c = t < 0.45 ? mix(vec3(0.0706, 0.0471, 0.0941), vec3(0.0275, 0.0275, 0.102), t / 0.45)
-           : mix(vec3(0.0275, 0.0275, 0.102), vec3(0.0196, 0.0196, 0.0627), clamp((t - 0.45) / 0.35, 0.0, 1.0));
-    outColor = vec4(c, 1.0);
-    return;
-  }
   outColor = vColor * cover;
 }`
 
@@ -110,7 +103,7 @@ const len2 = (x: number, y: number) => Math.sqrt(x * x + y * y)
 
 /** Floats a vertex: x, y; r, g, b, a premultiplied; shape x, y, z, mode */
 const STRIDE = 10
-const FLAT = 0, LINE = 1, DISC = 2, GLOW = 3, TEXT = 4, BACKDROP = 5, SOFT = 6, IMAGE = 7, RADIAL = 9, RRFILL = 10, RRSTROKE = 11
+const FLAT = 0, LINE = 1, DISC = 2, GLOW = 3, TEXT = 4, SOFT = 6, IMAGE = 7, RADIAL = 9, RRFILL = 10, RRSTROKE = 11
 
 export type RGBA = readonly [number, number, number, number]
 const parsed = new Map<string, RGBA>()
@@ -146,10 +139,6 @@ function parseColor(color: string): RGBA {
 }
 
 const ATLAS_W = 2048, ATLAS_H = 2048
-/** A hexagon's corners, pointed at the top, as drawHexGrid places them; and the miter at each */
-const HEX_COS = Array.from({ length: 6 }, (_, i) => Math.cos((Math.PI / 3) * i - Math.PI / 2))
-const HEX_SIN = Array.from({ length: 6 }, (_, i) => Math.sin((Math.PI / 3) * i - Math.PI / 2))
-const HEX_MITER = 1 / Math.cos(Math.PI / 6)
 /** The ramp texture: a row for each radial gradient's stops, 256 steps from r0 to r1 */
 const RAMP_W = 256, RAMP_H = 256
 
@@ -222,6 +211,24 @@ export class Painter {
   private scratch = document.createElement('canvas')
   private scratchCtx = this.scratch.getContext('2d')!
   private atlasDpr = 0
+  /**
+   * The frame's instanced layers, each where it falls among the triangles (the index count when it
+   * was drawn): the frame is drawn in runs, triangles and layers in turn, in the order they were drawn
+   */
+  private marks: Array<{ at: number; layer: Layer }> = []
+  private hexLayer = new HexGridLayer()
+  private backdropLayer = new BackdropLayer()
+  private agentLayer = new AgentBodyLayer()
+  private beamLayer = new BeamLayer()
+  /** Card layers, reused from frame to frame in the order they're asked for */
+  private cardLayers: CardLayer[] = []
+  private cardsUsed = 0
+  /** Shape layers, as the cards' */
+  private shapeLayers: ShapeLayer[] = []
+  private shapesUsed = 0
+  /** Dot layers, reused from frame to frame in the order they're asked for */
+  private dotLayers: DotsLayer[] = []
+  private dotsUsed = 0
   /** Under ?bench: the keys of this frame's new pictures */
   private newKeys: string[] = []
   /**
@@ -251,7 +258,7 @@ export class Painter {
     const counts = new Map<string, number>()
     ;(window as unknown as { __afVerts: () => object }).__afVerts = () => Object.fromEntries([...counts].toSorted((a, b) => b[1] - a[1]))
     const self = this as unknown as Record<string, (...a: unknown[]) => unknown>
-    for (const name of ['disc', 'glow', 'radial', 'polygon', 'stroke', 'image', 'backdrop', 'hexOutlines', 'roundRectFill', 'roundRectStroke']) {
+    for (const name of ['disc', 'glow', 'radial', 'polygon', 'stroke', 'image', 'backdrop', 'roundRectFill', 'roundRectStroke']) {
       const f = self[name].bind(this)
       self[name] = (...a: unknown[]) => {
         const before = this.nv; const r = f(...a)
@@ -294,6 +301,7 @@ export class Painter {
     gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.enableVertexAttribArray(2)
     // Made again on this context when it's needed
     this.bloomProgs = null; this.bloomTargets = []
+    this.hexLayer.lost(); this.backdropLayer.lost(); this.agentLayer.lost(); this.beamLayer.lost(); for (const l of this.cardLayers) l.lost(); for (const l of this.shapeLayers) l.lost(); for (const l of this.dotLayers) l.lost()
     this.ring = Array.from({ length: 3 }, () => ({ vbo: gl.createBuffer(), ibo: gl.createBuffer(), vCap: 0, iCap: 0 }))
 
     this.atlasTex = gl.createTexture()
@@ -329,8 +337,27 @@ export class Painter {
   }
 
   /** Every picture forgotten, to be drawn into the atlas again as it's next needed */
+  /** fillText's fast way to text it has drawn: font, baseline, zoom step, then the string */
+  private textFront = new Map<string, Map<CanvasTextBaseline, Map<number, Map<string, Sprite & { advance: number }>>>>()
+  private fontInfo = new Map<string, { ratio: number }>()
+  private lastS = NaN
+  private lastQ = 1
+  /** A font's size to the nearest quarter pixel, as fillText draws it: the rest of the way, a scale */
+  private fontEven(font: string) {
+    let f = this.fontInfo.get(font)
+    if (!f) {
+      const px = /(\d*\.?\d+)px/.exec(font)
+      let ratio = 1
+      if (px) { const size = parseFloat(px[1]), even = Math.max(0.25, Math.round(size * 4) / 4); if (even !== size) ratio = size / even }
+      f = { ratio }
+      if (this.fontInfo.size > 500) this.fontInfo.clear()
+      this.fontInfo.set(font, f)
+    }
+    return f
+  }
+
   private clearAtlas() {
-    this.glyphs.clear(); this.shelfX = this.shelfY = this.shelfH = 0
+    this.glyphs.clear(); this.textFront.clear(); this.shelfX = this.shelfY = this.shelfH = 0
     this.pending = []
   }
 
@@ -351,8 +378,12 @@ export class Painter {
       const last = pending[j - 1]
       let h = 0
       for (let k = i; k < j; k++) h = Math.max(h, pending[k].h)
-      // Resizing clears it; the gaps between pictures stay empty, as they are in the atlas
-      this.scratch.width = last.x + last.w - x0; this.scratch.height = h
+      // Only ever grown (resizing reallocates it); the part drawn is cleared first, and the gaps
+      // between pictures stay empty, as they are in the atlas
+      const w = last.x + last.w - x0
+      if (this.scratch.width < w || this.scratch.height < h) {
+        this.scratch.width = Math.max(this.scratch.width, w); this.scratch.height = Math.max(this.scratch.height, h)
+      } else g.clearRect(0, 0, w, h)
       for (let k = i; k < j; k++) {
         const p = pending[k]
         g.save()
@@ -361,7 +392,8 @@ export class Painter {
         p.draw(g)
         g.restore()
       }
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y, gl.RGBA, gl.UNSIGNED_BYTE, this.scratch)
+      // Just the part drawn: its top left corner, w by h
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, this.scratch)
       i = j
     }
   }
@@ -391,13 +423,16 @@ export class Painter {
     this.dpr = dpr
     const w = Math.round(width * dpr), h = Math.round(height * dpr)
     if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h }
-    if (dpr !== this.atlasDpr || this.shelfY > ATLAS_H * 0.85) {
-      // Labels that change (counting down) fill the atlas over time: start it again
+    if (dpr !== this.atlasDpr || this.shelfY + this.shelfH + 4 > ATLAS_H - ATLAS_H / 4) {
+      // Labels that change (counting down) fill the atlas over time: start it again, while the
+      // biggest picture it takes (a quarter of its height, sprite()) still fits on a row of its own.
+      // With less room, a picture that didn't fit was left out of its frame: a glow blinking out
       this.clearAtlas(); this.atlasDpr = dpr
     }
     // Gradients that change (a color fading) fill the ramp over time: start it again between frames
     if (this.rampNext > RAMP_H * 0.85) { this.rampRows.clear(); this.rampNext = 0 }
     this.nv = 0; this.ni = 0
+    this.marks = []; this.dotsUsed = 0; this.cardsUsed = 0; this.shapesUsed = 0
     this.resW = width; this.resH = height
     this.frameU[3] = dpr
   }
@@ -413,7 +448,7 @@ export class Painter {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.bindVertexArray(this.vao)
     gl.viewport(0, 0, this.canvas.width, this.canvas.height)
-    if (this.ni === 0) {
+    if (this.ni === 0 && this.marks.length === 0) {
       gl.clearColor(0, 0, 0, 1)
       gl.clear(gl.COLOR_BUFFER_BIT)
       return
@@ -439,8 +474,78 @@ export class Painter {
     // The bloom's light first: the scene drawn again, small, then blurred
     if (bloom > 0) this.bloom(gl)
     // The scene's first draw covers the canvas: nothing to clear
-    gl.drawElements(gl.TRIANGLES, this.ni, gl.UNSIGNED_INT, 0)
+    this.drawScene(gl, this.dpr)
     if (bloom > 0) this.bloomAdd(gl, bloom)
+  }
+
+  /** The frame's runs in order: triangles from the stream, and the instanced layers between them */
+  private drawScene(gl: WebGL2RenderingContext, dpr: number) {
+    let from = 0
+    const view = { resW: this.resW, resH: this.resH, dpr, frameDpr: this.dpr }
+    // The stream's program and arrays are bound coming in; between layers, bound again only to draw
+    // triangles, and a layer after one of its kind binds nothing
+    unbind()
+    useProgram(gl, this.program!); bindVao(gl, this.vao)
+    const stream = (n: number, at: number) => {
+      useProgram(gl, this.program!); bindVao(gl, this.vao)
+      gl.drawElements(gl.TRIANGLES, n, gl.UNSIGNED_INT, at * 4)
+    }
+    for (const { at, layer } of this.marks) {
+      if (at > from) stream(at - from, from)
+      layer.draw(gl, view)
+      from = at
+    }
+    if (this.ni > from) stream(this.ni - from, from)
+    // Left as the stream's, as callers expect
+    useProgram(gl, this.program!); bindVao(gl, this.vao)
+    unbind()
+  }
+
+  /** An instanced layer, drawn here in the frame's order */
+  layer(l: Layer) { this.marks.push({ at: this.ni, layer: l }) }
+
+  /** The view's hex grid as a layer: see HexGridLayer */
+  hexGrid(transform: { x: number; y: number; scale: number }, width: number, height: number, time: number, color: string) {
+    this.hexLayer.set(transform, width, height, time, color)
+    this.layer(this.hexLayer)
+  }
+
+  /** The agents' hexagons as a layer: see AgentBodyLayer */
+  agentBodies(data: ArrayLike<number>, count: number, cam: readonly [number, number, number], interior: string, outerAlpha: number) {
+    if (count === 0) return
+    this.agentLayer.set(data, count, cam, interior, outerAlpha)
+    this.layer(this.agentLayer)
+  }
+
+  /** Small shapes as a layer: see ShapeLayer */
+  shapes(data: ArrayLike<number>, count: number, cam: readonly [number, number, number]) {
+    if (count === 0) return
+    const l = this.shapeLayers[this.shapesUsed++] ??= new ShapeLayer()
+    l.set(data, count, cam)
+    this.layer(l)
+  }
+
+  /** Beams as a layer: see BeamLayer */
+  beams(data: ArrayLike<number>, count: number, cam: readonly [number, number, number]) {
+    if (count === 0) return
+    this.beamLayer.set(data, count, cam)
+    this.layer(this.beamLayer)
+  }
+
+  /** Tool cards as a layer: see CardLayer */
+  cards(data: ArrayLike<number>, count: number, cam: readonly [number, number, number], ringColor: string) {
+    if (count === 0) return
+    const l = this.cardLayers[this.cardsUsed++] ??= new CardLayer()
+    l.set(data, count, cam, ringColor)
+    this.layer(l)
+  }
+
+  /** Filled circles as a layer, x, y, radius, alpha each, in the canvas's pixels: see DotsLayer */
+  dots(dots: ArrayLike<number>, count: number, color: string) {
+    if (count === 0) return
+    const l = this.dotLayers[this.dotsUsed++] ??= new DotsLayer()
+    l.set(dots, count, color)
+    this.layer(l)
   }
 
   // ── Bloom ─────────────────────────────────────────────────────────────────────
@@ -512,7 +617,7 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
     gl.bindFramebuffer(gl.FRAMEBUFFER, q1.fb)
     gl.viewport(0, 0, q1.w, q1.h)
     gl.uniform1f(this.uDpr, this.dpr / 4)
-    gl.drawElements(gl.TRIANGLES, this.ni, gl.UNSIGNED_INT, 0)
+    this.drawScene(gl, this.dpr / 4)
     gl.uniform1f(this.uDpr, this.dpr)
     // Blurred across, then down
     gl.disable(gl.BLEND)
@@ -587,42 +692,9 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
    * radii given in this canvas's pixels
    */
   backdrop(cx: number, cy: number, rx: number, ry: number) {
-    const w = this.resW, h = this.resH
-    this.reserve(4, 6)
-    const i = this.v(0, 0, 0, 0, 0, 1, false, -cx / rx, -cy / ry, 0, BACKDROP)
-    this.v(w, 0, 0, 0, 0, 1, false, (w - cx) / rx, -cy / ry, 0, BACKDROP)
-    this.v(w, h, 0, 0, 0, 1, false, (w - cx) / rx, (h - cy) / ry, 0, BACKDROP)
-    this.v(0, h, 0, 0, 0, 1, false, -cx / rx, (h - cy) / ry, 0, BACKDROP)
-    this.quad(i, i + 1, i + 2, i + 3)
-  }
-
-  /**
-   * Closed outlines of regular hexagons, pointed at the top, as stroke() strokes the path drawHexGrid
-   * makes for each: the same strip, mitred, its corners' offsets known ahead (each corner's normal
-   * points out from the middle, the miter 1 / cos 30°), so no path is built. `centers` x, y pairs and
-   * each one's alpha, in the canvas's pixels; `radius` and `width` too
-   */
-  hexOutlines(centers: ArrayLike<number>, alphas: ArrayLike<number>, count: number, radius: number, width: number, color: string) {
-    const [r, g, b, ca] = rgba(color)
-    let hw = width / 2, dim = 1
-    const min = 0.5 / this.dpr
-    if (hw < min) { dim = hw / min; hw = min }
-    const e = hw + 1 / this.dpr, out = e * HEX_MITER
-    this.reserve(count * 14, count * 36)
-    for (let h = 0; h < count; h++) {
-      const a = ca * alphas[h] * dim
-      if (a <= 0.001) continue
-      const cx = centers[2 * h], cy = centers[2 * h + 1]
-      let base = -1
-      for (let k = 0; k <= 6; k++) {
-        const c = HEX_COS[k % 6], s = HEX_SIN[k % 6]
-        const px = cx + radius * c, py = cy + radius * s
-        const i = this.v(px + c * out, py + s * out, r, g, b, a, false, e, hw, 0, LINE)
-        this.v(px - c * out, py - s * out, r, g, b, a, false, -e, hw, 0, LINE)
-        if (base >= 0) this.quad(base, i, i + 1, base + 1)
-        base = i
-      }
-    }
+    // A layer of its own: it covers every pixel, and the triangles' larger shader would cost each
+    this.backdropLayer.set(cx, cy, rx, ry)
+    this.layer(this.backdropLayer)
   }
 
   // ── Shapes ────────────────────────────────────────────────────────────────────
@@ -965,6 +1037,19 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
     color: string, alpha = 1, scale = 1, shadow?: { color: string; blur: number },
   ) {
     if (!str) return
+    // Text without a shadow drawn before at this font, baseline and zoom step: found by nested
+    // lookups, with no key to build and the font's size parsed once
+    if (!shadow) {
+      const f = this.fontEven(font), s = scale * f.ratio
+      const q = s === this.lastS ? this.lastQ : (this.lastQ = quantize(this.lastS = s))
+      const sp = this.textFront.get(font)?.get(baseline)?.get(q)?.get(str)
+      if (sp) {
+        const dx = align === 'center' ? -sp.advance / 2 : align === 'right' || align === 'end' ? -sp.advance : 0
+        this.image(sp, x + dx * s, y, s, alpha, color)
+        return
+      }
+    }
+    const font0 = font
     // A size that changes smoothly (an icon breathing with its node): drawn at the nearest quarter
     // pixel and scaled the rest of the way, so it reuses a picture
     const px = /(\d*\.?\d+)px/.exec(font)
@@ -1001,6 +1086,15 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
       ;(sp as Sprite & { advance?: number }).advance = m.width
     }
     const advance = (sp as Sprite & { advance?: number }).advance ?? 0
+    if (!shadow) {
+      const byFont = this.textFront.get(font0) ?? new Map<CanvasTextBaseline, Map<number, Map<string, Sprite & { advance: number }>>>()
+      this.textFront.set(font0, byFont)
+      const byBase = byFont.get(baseline) ?? new Map<number, Map<string, Sprite & { advance: number }>>()
+      byFont.set(baseline, byBase)
+      const byQ = byBase.get(q) ?? new Map<string, Sprite & { advance: number }>()
+      byBase.set(q, byQ)
+      byQ.set(str, sp as Sprite & { advance: number })
+    }
     const dx = align === 'center' ? -advance / 2 : align === 'right' || align === 'end' ? -advance : 0
     if (shadow) this.image(sp, x + dx * scale, y, scale, alpha * rgba(color)[3])
     else this.image(sp, x + dx * scale, y, scale, alpha, color)
@@ -1032,21 +1126,36 @@ export function stripTriangles(n: number): Uint16Array {
   return t
 }
 
+const fans = new Map<number, Uint16Array>()
+/** A convex polygon's fan from its first corner: n - 2 triangles */
+export function fanTriangles(n: number): Uint16Array {
+  let t = fans.get(n)
+  if (!t) {
+    t = new Uint16Array((n - 2) * 3)
+    for (let i = 1; i < n - 1; i++) { t[3 * i - 3] = 0; t[3 * i - 2] = i; t[3 * i - 1] = i + 1 }
+    fans.set(n, t)
+  }
+  return t
+}
+
 /**
  * Triangles covering a simple polygon, by clipping its ears: a fan where it's convex, as most
  * are. Indices into its vertices, three a triangle
  */
-function triangulate(xy: ArrayLike<number>, n: number, ccw: boolean): number[] {
+function triangulate(xy: ArrayLike<number>, n: number, ccw: boolean): ArrayLike<number> {
+  // Convex, as most are: the fan from the first corner, its indices made once for each size
+  const s = ccw ? 1 : -1
+  let convex = true
+  for (let i = 0; i < n; i++) {
+    const a = i, b = i + 1 < n ? i + 1 : i + 1 - n, c = i + 2 < n ? i + 2 : i + 2 - n
+    const t = (xy[2 * b] - xy[2 * a]) * (xy[2 * c + 1] - xy[2 * a + 1]) - (xy[2 * b + 1] - xy[2 * a + 1]) * (xy[2 * c] - xy[2 * a])
+    if (t * s < -1e-9) { convex = false; break }
+  }
+  if (convex) return fanTriangles(n)
   const out: number[] = []
   const cross = (a: number, b: number, c: number) =>
     (xy[2 * b] - xy[2 * a]) * (xy[2 * c + 1] - xy[2 * a + 1]) - (xy[2 * b + 1] - xy[2 * a + 1]) * (xy[2 * c] - xy[2 * a])
   const turn = (a: number, b: number, c: number) => (ccw ? cross(a, b, c) : -cross(a, b, c))
-  let convex = true
-  for (let i = 0; i < n && convex; i++) if (turn(i, (i + 1) % n, (i + 2) % n) < -1e-9) convex = false
-  if (convex) {
-    for (let i = 1; i < n - 1; i++) out.push(0, i, i + 1)
-    return out
-  }
   const idx = Array.from({ length: n }, (_, i) => i)
   const inside = (p: number, a: number, b: number, c: number) =>
     turn(a, b, p) >= 0 && turn(b, c, p) >= 0 && turn(c, a, p) >= 0

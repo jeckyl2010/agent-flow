@@ -2,7 +2,8 @@ import { Agent, ToolCallNode, Particle, Edge, BEAM, ANIM } from '@/lib/agent-typ
 import { COLORS } from '@/lib/colors'
 import { alphaHex } from '@/lib/utils'
 import { MIN_VISIBLE_OPACITY } from '@/lib/canvas-constants'
-import type { StripFill, StripPoints } from '../gl/context2d'
+import type { Beams, StripFill, StripPoints } from '../gl/context2d'
+import { rgba } from '../gl/painter'
 
 export function bezierPoint(t: number, p0: number, p1: number, p2: number, p3: number) {
   const mt = 1 - t
@@ -106,6 +107,9 @@ export function getActiveEdgeIds(particles: Particle[]): Set<string> {
   return ids
 }
 
+/** The beams' instances, reused from frame to frame */
+let beamData = new Float64Array(0)
+
 export function drawEdges(
   ctx: CanvasRenderingContext2D,
   edges: Edge[],
@@ -114,6 +118,37 @@ export function drawEdges(
   activeEdgeIds: Set<string>,
   time: number,
 ) {
+  // On the GPU, every beam in one draw, each its curve, widths and color: built there, in order
+  const gpu = ctx as unknown as Partial<Beams>
+  if (gpu.beamsLayer) {
+    let n = 0
+    const put = (fx: number, fy: number, c1x: number, c1y: number, c2x: number, c2y: number, tx: number, ty: number, sw: number, ew: number, color: string, alpha: number) => {
+      if (beamData.length < (n + 1) * 14) { const next = new Float64Array(Math.max(64, (n + 1) * 28)); next.set(beamData); beamData = next }
+      const [r, g, b] = rgba(color)
+      // The alpha as the color string carried it, in 255ths (alphaHex)
+      const a = Math.floor(alpha * 255) / 255
+      const o = n++ * 14
+      beamData[o] = fx; beamData[o + 1] = fy; beamData[o + 2] = c1x; beamData[o + 3] = c1y
+      beamData[o + 4] = c2x; beamData[o + 5] = c2y; beamData[o + 6] = tx; beamData[o + 7] = ty
+      beamData[o + 8] = r * a; beamData[o + 9] = g * a; beamData[o + 10] = b * a; beamData[o + 11] = a
+      beamData[o + 12] = sw; beamData[o + 13] = ew
+    }
+    for (const edge of edges) {
+      const from = resolveEdgeSource(edge, agents, toolCalls, MIN_VISIBLE_OPACITY)
+      if (!from) continue
+      const target = resolveEdgeTarget(edge, agents, toolCalls, MIN_VISIBLE_OPACITY)
+      if (!target) continue
+      const active = activeEdgeIds.has(edge.id)
+      const alpha = (active ? BEAM.activeAlpha : BEAM.idleAlpha) * (active ? Math.sin(time * ANIM.pulseSpeed) * 0.1 + 0.9 : 1)
+      const cp = computeControlPoints(from.x, from.y, target.x, target.y)
+      if (!cp) continue
+      const color = edge.type === 'tool' ? COLORS.tool : COLORS.holoBase
+      const bw = edge.type === 'tool' ? BEAM.tool : BEAM.parentChild
+      put(from.x, from.y, cp.cp1x, cp.cp1y, cp.cp2x, cp.cp2y, target.x, target.y, bw.startW, bw.endW, color, alpha)
+      if (active) put(from.x, from.y, cp.cp1x, cp.cp1y, cp.cp2x, cp.cp2y, target.x, target.y, bw.startW + BEAM.glowExtra.startW, bw.endW + BEAM.glowExtra.endW, color, BEAM.glowExtra.alpha)
+    }
+    if (gpu.beamsLayer(beamData, n)) return
+  }
   for (const edge of edges) {
     const fromAgent = resolveEdgeSource(edge, agents, toolCalls, MIN_VISIBLE_OPACITY)
     if (!fromAgent) continue
