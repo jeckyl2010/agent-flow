@@ -168,6 +168,21 @@ async function main() {
           if (INCL.test(name) && !seen.has(name)) { seen.add(name); incl.set(name, (incl.get(name) ?? 0) + (dt[i] ?? 0)) }
         }
       }
+      // AF_CALLERS=name: that function's time by the nearest draw* function above it
+      if (process.env.AF_CALLERS) {
+        const by = new Map()
+        for (let i = 0; i < profile.samples.length; i++) {
+          let hit = false, who = '(none)'
+          for (let id = profile.samples[i]; id !== undefined; id = parent.get(id)) {
+            const name = byId.get(id).callFrame.functionName
+            if (!hit && name === process.env.AF_CALLERS) hit = true
+            else if (hit && /^draw/.test(name)) { who = name; break }
+          }
+          if (hit) by.set(who, (by.get(who) ?? 0) + (dt[i] ?? 0))
+        }
+        incl.set('— callers of ' + process.env.AF_CALLERS + ' —', 0)
+        for (const [k, us] of by) incl.set('  ' + k, us)
+      }
       inclusive = [...incl].toSorted((a, b) => b[1] - a[1]).slice(0, 30).map(([k, us]) => `${(us / wall / 1000).toFixed(2).padStart(6)} ms/s  ${k}`)
     }
     // The page's renderer is the busiest one; the GPU process is the only one of its kind

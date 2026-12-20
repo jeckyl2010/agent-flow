@@ -428,3 +428,94 @@ export class AgentBodyLayer implements Layer {
 
   lost() { this.gpu.lost() }
 }
+
+// ── Tool cards ────────────────────────────────────────────────────────────────────
+
+const CARD_VS = `#version 300 es
+uniform vec2 res;
+uniform vec3 cam;
+uniform float frameDpr;
+in vec2 corner;
+in vec4 a0;            // center x, y, half width, half height (the drawing's units)
+in vec4 a1;            // the fill, premultiplied
+in vec4 a2;            // the outline, premultiplied
+in vec4 a3;            // corner radius, outline width, ring radius, opacity
+in vec4 a4;            // the ring's start angle and sweep (0: none), its dash on and off (0: solid)
+out vec2 vLocal;
+flat out vec4 v0; flat out vec4 v1; flat out vec4 v2; flat out vec4 v3; flat out vec4 v4;
+void main() {
+  v0 = a0; v1 = a1; v2 = a2; v3 = a3; v4 = a4;
+  float reach = max(max(a0.z, a0.w) + a3.y, a4.y > 0.0 ? a3.z + 1.0 : 0.0) + 1.0 + 3.0 / (frameDpr * cam.z);
+  vLocal = corner * reach;
+  vec2 p = (a0.xy + vLocal) * cam.z + cam.xy;
+  vec2 c = p / res * 2.0 - 1.0;
+  gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
+}`
+
+const CARD_FS = `#version 300 es
+precision highp float;
+uniform vec3 cam;
+uniform float dpr;
+uniform float frameDpr;
+uniform vec4 ringColor;   // premultiplied
+in vec2 vLocal;
+flat in vec4 v0; flat in vec4 v1; flat in vec4 v2; flat in vec4 v3; flat in vec4 v4;
+out vec4 outColor;
+vec4 over(vec4 top, vec4 under) { return top + under * (1.0 - top.a); }
+void main() {
+  float z = cam.z, px = 1.0 / frameDpr;
+  // The rounded rectangle as the painter's: in CSS pixels, each corner six chords
+  float r = v3.x * z;
+  vec2 q = abs(vLocal * z) - (v0.zw * z - r);
+  float d = max(q.x, q.y) - r;
+  if (q.x > 0.0 && q.y > 0.0) {
+    float m = max(max(dot(q, vec2(0.9914448613738104, 0.1305261922200516)), dot(q, vec2(0.9238795325112867, 0.3826834323650898))),
+                  max(dot(q, vec2(0.7933533402912352, 0.6087614290087207)), dot(q, vec2(0.6087614290087207, 0.7933533402912352))));
+    m = max(m, max(dot(q, vec2(0.3826834323650898, 0.9238795325112867)), dot(q, vec2(0.1305261922200516, 0.9914448613738104))));
+    d = max(d, m - r * 0.9914448613738104);
+  }
+  vec4 c = v1 * (d < 0.0 ? 1.0 : d < px ? clamp(0.5 - d * dpr, 0.0, 1.0) : 0.0);
+  float hw = v3.y * z * 0.5;
+  c = over(v2 * (abs(d) > hw + px ? 0.0 : clamp((hw - abs(d)) * dpr + 0.5, 0.0, 1.0)), c);
+  // The spinning ring: an arc from its start, clockwise, 1.5 wide
+  if (v4.y > 0.0) {
+    float rr = v3.z * z, rd = length(vLocal * z) - rr, rhw = 0.75 * z;
+    float cover = abs(rd) > rhw + px ? 0.0 : clamp((rhw - abs(rd)) * dpr + 0.5, 0.0, 1.0);
+    float a = mod(atan(vLocal.y, vLocal.x) - v4.x, 6.283185307179586);
+    if (a > v4.y) cover = 0.0;
+    if (v4.z > 0.0 && mod(a * v3.z, v4.z + v4.w) >= v4.z) cover = 0.0;
+    c = over(ringColor * cover, c);
+  }
+  outColor = c * v3.w;
+}`
+
+/** Tool cards, one instance each: fill, outline and spinning ring, in that order, in the cards' order */
+export class CardLayer implements Layer {
+  private gpu = new Instances(CARD_VS, CARD_FS, [4, 4, 4, 4, 4], ['a0', 'a1', 'a2', 'a3', 'a4'])
+  private cam = [0, 0, 1]
+  private ring = [0, 0, 0, 0]
+
+  set(data: ArrayLike<number>, count: number, cam: readonly [number, number, number], ringColor: string) {
+    this.cam = [cam[0], cam[1], cam[2]]
+    const [r, g, b, a] = rgba(ringColor)
+    this.ring = [r * a, g * a, b * a, a]
+    this.gpu.reserve(count)
+    const d = this.gpu.data
+    for (let i = 0; i < count * 20; i++) d[i] = data[i]
+    this.gpu.count = count
+    this.gpu.dirty = true
+  }
+
+  draw(gl: WebGL2RenderingContext, view: LayerView) {
+    if (!this.gpu.use(gl)) return
+    const u = (n: string) => this.gpu.u(gl, n)
+    gl.uniform2f(u('res'), view.resW, view.resH)
+    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
+    gl.uniform1f(u('frameDpr'), view.frameDpr)
+    gl.uniform1f(u('dpr'), view.dpr)
+    gl.uniform4f(u('ringColor'), this.ring[0], this.ring[1], this.ring[2], this.ring[3])
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.gpu.count)
+  }
+
+  lost() { this.gpu.lost() }
+}
