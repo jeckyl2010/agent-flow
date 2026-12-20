@@ -13,7 +13,7 @@
  */
 import { VERTEX as FULLSCREEN, blurShader } from '../gl-bloom'
 import { benchProbe } from '@/lib/bench-probe'
-import { AgentBodyLayer, BackdropLayer, BeamLayer, CardLayer, ShapeLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
+import { bindVao, unbind, useProgram, AgentBodyLayer, BackdropLayer, BeamLayer, CardLayer, ShapeLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
 
 const VERTEX = `#version 300 es
 uniform vec2 res;
@@ -480,15 +480,23 @@ export class Painter {
   private drawScene(gl: WebGL2RenderingContext, dpr: number) {
     let from = 0
     const view = { resW: this.resW, resH: this.resH, dpr, frameDpr: this.dpr }
+    // The stream's program and arrays are bound coming in; between layers, bound again only to draw
+    // triangles, and a layer after one of its kind binds nothing
+    unbind()
+    useProgram(gl, this.program!); bindVao(gl, this.vao)
+    const stream = (n: number, at: number) => {
+      useProgram(gl, this.program!); bindVao(gl, this.vao)
+      gl.drawElements(gl.TRIANGLES, n, gl.UNSIGNED_INT, at * 4)
+    }
     for (const { at, layer } of this.marks) {
-      if (at > from) gl.drawElements(gl.TRIANGLES, at - from, gl.UNSIGNED_INT, from * 4)
+      if (at > from) stream(at - from, from)
       layer.draw(gl, view)
-      // The stream's own state again (its uniforms stay with its program)
-      gl.useProgram(this.program)
-      gl.bindVertexArray(this.vao)
       from = at
     }
-    if (this.ni > from) gl.drawElements(gl.TRIANGLES, this.ni - from, gl.UNSIGNED_INT, from * 4)
+    if (this.ni > from) stream(this.ni - from, from)
+    // Left as the stream's, as callers expect
+    useProgram(gl, this.program!); bindVao(gl, this.vao)
+    unbind()
   }
 
   /** An instanced layer, drawn here in the frame's order */

@@ -33,16 +33,29 @@ function program(gl: WebGL2RenderingContext, vs: string, fs: string, attribs: st
   return p
 }
 
+/** A program shared by every layer drawn with it, its uniforms' places and the values last set */
+interface Shared { prog: WebGLProgram; loc: Map<string, WebGLUniformLocation | null>; val: Map<string, number[]> }
+const shared = new Map<string, Shared>()
+
+/**
+ * What's bound, so a layer drawn after one of its kind (or the stream after the stream) sends nothing
+ * again: each call is one more command the GPU process reads. null: not known, sent anyway
+ */
+const bound: { prog: WebGLProgram | null; vao: WebGLVertexArrayObject | null } = { prog: null, vao: null }
+export function useProgram(gl: WebGL2RenderingContext, p: WebGLProgram) { if (bound.prog !== p) { gl.useProgram(p); bound.prog = p } }
+export function bindVao(gl: WebGL2RenderingContext, v: WebGLVertexArrayObject | null) { if (bound.vao !== v) { gl.bindVertexArray(v); bound.vao = v } }
+/** What's bound isn't known any more (bound outside these) */
+export function unbind() { bound.prog = null; bound.vao = null }
+
 /**
  * A layer's GL side: its program, a quad's four corners (attribute 0) and a buffer of instances
  * (attributes from 1, `sizes` floats each), sent up again only when they change
  */
 class Instances {
-  private prog: WebGLProgram | null = null
+  private sh: Shared | null = null
   private vao: WebGLVertexArrayObject | null = null
   private buf: WebGLBuffer | null = null
   private cap = 0
-  private uniforms = new Map<string, WebGLUniformLocation | null>()
   data = new Float32Array(0)
   count = 0
   dirty = true
@@ -57,10 +70,14 @@ class Instances {
   }
 
   use(gl: WebGL2RenderingContext): boolean {
-    if (!this.prog) {
-      this.prog = program(gl, this.vs, this.fs, ['corner', ...this.names])
+    if (!this.sh) {
+      const key = this.vs + this.fs
+      let sh = shared.get(key)
+      if (!sh) { sh = { prog: program(gl, this.vs, this.fs, ['corner', ...this.names]), loc: new Map(), val: new Map() }; shared.set(key, sh) }
+      this.sh = sh
       this.vao = gl.createVertexArray()
       gl.bindVertexArray(this.vao)
+      bound.vao = this.vao
       if (this.quad) {
         const quad = gl.createBuffer()
         gl.bindBuffer(gl.ARRAY_BUFFER, quad)
@@ -73,8 +90,8 @@ class Instances {
       this.dirty = true
     }
     if (this.count === 0) return false
-    gl.useProgram(this.prog)
-    gl.bindVertexArray(this.vao)
+    useProgram(gl, this.sh.prog)
+    bindVao(gl, this.vao)
     if (this.dirty) {
       const stride = this.sizes.reduce((a, b) => a + b, 0)
       gl.bindBuffer(gl.ARRAY_BUFFER, this.buf)
@@ -95,13 +112,21 @@ class Instances {
     return true
   }
 
-  u(gl: WebGL2RenderingContext, name: string) {
-    let l = this.uniforms.get(name)
-    if (l === undefined) { l = gl.getUniformLocation(this.prog!, name); this.uniforms.set(name, l) }
-    return l
+  /** A float uniform (1 to 4 of them), sent only when it differs from what its program holds */
+  uf(gl: WebGL2RenderingContext, name: string, ...v: number[]) {
+    const sh = this.sh!
+    const was = sh.val.get(name)
+    if (was && was.length === v.length && was.every((x, i) => x === v[i])) return
+    sh.val.set(name, v)
+    let l = sh.loc.get(name)
+    if (l === undefined) { l = gl.getUniformLocation(sh.prog, name); sh.loc.set(name, l) }
+    if (v.length === 1) gl.uniform1f(l, v[0])
+    else if (v.length === 2) gl.uniform2f(l, v[0], v[1])
+    else if (v.length === 3) gl.uniform3f(l, v[0], v[1], v[2])
+    else gl.uniform4f(l, v[0], v[1], v[2], v[3])
   }
 
-  lost() { this.prog = null; this.vao = null; this.buf = null; this.uniforms.clear() }
+  lost() { this.sh = null; this.vao = null; this.buf = null; shared.clear(); unbind() }
 }
 
 // ── The hex grid ──────────────────────────────────────────────────────────────────
@@ -187,13 +212,12 @@ export class HexGridLayer implements Layer {
 
   draw(gl: WebGL2RenderingContext, view: LayerView) {
     if (!this.gpu.use(gl)) return
-    const u = (n: string) => this.gpu.u(gl, n)
-    gl.uniform2f(u('res'), view.resW, view.resH)
-    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
-    gl.uniform1f(u('frameDpr'), view.frameDpr)
-    gl.uniform1f(u('dpr'), view.dpr)
-    gl.uniform1f(u('phase'), this.phase)
-    gl.uniform3f(u('color'), this.color[0], this.color[1], this.color[2])
+    this.gpu.uf(gl, 'res', view.resW, view.resH)
+    this.gpu.uf(gl, 'cam', this.cam[0], this.cam[1], this.cam[2])
+    this.gpu.uf(gl, 'frameDpr', view.frameDpr)
+    this.gpu.uf(gl, 'dpr', view.dpr)
+    this.gpu.uf(gl, 'phase', this.phase)
+    this.gpu.uf(gl, 'color', this.color[0], this.color[1], this.color[2])
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 14, this.gpu.count)
   }
 
@@ -252,11 +276,10 @@ export class DotsLayer implements Layer {
 
   draw(gl: WebGL2RenderingContext, view: LayerView) {
     if (!this.gpu.use(gl)) return
-    const u = (n: string) => this.gpu.u(gl, n)
-    gl.uniform2f(u('res'), view.resW, view.resH)
-    gl.uniform1f(u('frameDpr'), view.frameDpr)
-    gl.uniform1f(u('dpr'), view.dpr)
-    gl.uniform3f(u('color'), this.color[0], this.color[1], this.color[2])
+    this.gpu.uf(gl, 'res', view.resW, view.resH)
+    this.gpu.uf(gl, 'frameDpr', view.frameDpr)
+    this.gpu.uf(gl, 'dpr', view.dpr)
+    this.gpu.uf(gl, 'color', this.color[0], this.color[1], this.color[2])
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.gpu.count)
   }
 
@@ -302,8 +325,8 @@ export class BackdropLayer implements Layer {
       this.vao = gl.createVertexArray()
       for (const n of ['ellipse', 'dpr', 'resH']) this.loc[n] = gl.getUniformLocation(this.prog, n)
     }
-    gl.useProgram(this.prog)
-    gl.bindVertexArray(this.vao)
+    useProgram(gl, this.prog)
+    bindVao(gl, this.vao)
     gl.uniform4f(this.loc.ellipse, this.e[0], this.e[1], this.e[2], this.e[3])
     gl.uniform1f(this.loc.dpr, view.dpr)
     gl.uniform1f(this.loc.resH, view.resH)
@@ -416,13 +439,12 @@ export class AgentBodyLayer implements Layer {
 
   draw(gl: WebGL2RenderingContext, view: LayerView) {
     if (!this.gpu.use(gl)) return
-    const u = (n: string) => this.gpu.u(gl, n)
-    gl.uniform2f(u('res'), view.resW, view.resH)
-    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
-    gl.uniform1f(u('frameDpr'), view.frameDpr)
-    gl.uniform1f(u('dpr'), view.dpr)
-    gl.uniform4f(u('interior'), this.interior[0], this.interior[1], this.interior[2], this.interior[3])
-    gl.uniform1f(u('outerAlpha'), this.outerAlpha)
+    this.gpu.uf(gl, 'res', view.resW, view.resH)
+    this.gpu.uf(gl, 'cam', this.cam[0], this.cam[1], this.cam[2])
+    this.gpu.uf(gl, 'frameDpr', view.frameDpr)
+    this.gpu.uf(gl, 'dpr', view.dpr)
+    this.gpu.uf(gl, 'interior', this.interior[0], this.interior[1], this.interior[2], this.interior[3])
+    this.gpu.uf(gl, 'outerAlpha', this.outerAlpha)
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.gpu.count)
   }
 
@@ -508,12 +530,11 @@ export class CardLayer implements Layer {
 
   draw(gl: WebGL2RenderingContext, view: LayerView) {
     if (!this.gpu.use(gl)) return
-    const u = (n: string) => this.gpu.u(gl, n)
-    gl.uniform2f(u('res'), view.resW, view.resH)
-    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
-    gl.uniform1f(u('frameDpr'), view.frameDpr)
-    gl.uniform1f(u('dpr'), view.dpr)
-    gl.uniform4f(u('ringColor'), this.ring[0], this.ring[1], this.ring[2], this.ring[3])
+    this.gpu.uf(gl, 'res', view.resW, view.resH)
+    this.gpu.uf(gl, 'cam', this.cam[0], this.cam[1], this.cam[2])
+    this.gpu.uf(gl, 'frameDpr', view.frameDpr)
+    this.gpu.uf(gl, 'dpr', view.dpr)
+    this.gpu.uf(gl, 'ringColor', this.ring[0], this.ring[1], this.ring[2], this.ring[3])
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.gpu.count)
   }
 
@@ -628,11 +649,10 @@ export class BeamLayer implements Layer {
 
   draw(gl: WebGL2RenderingContext, view: LayerView) {
     if (!this.gpu.use(gl)) return
-    const u = (n: string) => this.gpu.u(gl, n)
-    gl.uniform2f(u('res'), view.resW, view.resH)
-    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
-    gl.uniform1f(u('frameDpr'), view.frameDpr)
-    gl.uniform1f(u('dpr'), view.dpr)
+    this.gpu.uf(gl, 'res', view.resW, view.resH)
+    this.gpu.uf(gl, 'cam', this.cam[0], this.cam[1], this.cam[2])
+    this.gpu.uf(gl, 'frameDpr', view.frameDpr)
+    this.gpu.uf(gl, 'dpr', view.dpr)
     gl.drawArraysInstanced(gl.TRIANGLES, 0, BEAM_SEGMENTS * 18 + 12, this.gpu.count)
   }
 
@@ -722,11 +742,10 @@ export class ShapeLayer implements Layer {
 
   draw(gl: WebGL2RenderingContext, view: LayerView) {
     if (!this.gpu.use(gl)) return
-    const u = (n: string) => this.gpu.u(gl, n)
-    gl.uniform2f(u('res'), view.resW, view.resH)
-    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
-    gl.uniform1f(u('frameDpr'), view.frameDpr)
-    gl.uniform1f(u('dpr'), view.dpr)
+    this.gpu.uf(gl, 'res', view.resW, view.resH)
+    this.gpu.uf(gl, 'cam', this.cam[0], this.cam[1], this.cam[2])
+    this.gpu.uf(gl, 'frameDpr', view.frameDpr)
+    this.gpu.uf(gl, 'dpr', view.dpr)
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.gpu.count)
   }
 
