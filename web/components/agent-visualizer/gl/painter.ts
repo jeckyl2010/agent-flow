@@ -423,8 +423,10 @@ export class Painter {
     this.dpr = dpr
     const w = Math.round(width * dpr), h = Math.round(height * dpr)
     if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h }
-    if (dpr !== this.atlasDpr || this.shelfY > ATLAS_H * 0.85) {
-      // Labels that change (counting down) fill the atlas over time: start it again
+    if (dpr !== this.atlasDpr || this.shelfY + this.shelfH + 4 > ATLAS_H - ATLAS_H / 4) {
+      // Labels that change (counting down) fill the atlas over time: start it again, while the
+      // biggest picture it takes (a quarter of its height, sprite()) still fits on a row of its own.
+      // With less room, a picture that didn't fit was left out of its frame: a glow blinking out
       this.clearAtlas(); this.atlasDpr = dpr
     }
     // Gradients that change (a color fading) fill the ramp over time: start it again between frames
