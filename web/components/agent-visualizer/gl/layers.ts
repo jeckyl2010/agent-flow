@@ -638,3 +638,97 @@ export class BeamLayer implements Layer {
 
   lost() { this.gpu.lost() }
 }
+
+// ── Shapes ────────────────────────────────────────────────────────────────────────
+
+const SHAPE_VS = `#version 300 es
+uniform vec2 res;
+uniform vec3 cam;
+uniform float frameDpr;
+in vec2 corner;
+in vec4 a0;            // x, y (the drawing's units), p0, p1
+in vec4 a1;            // the color (not premultiplied), its alpha
+in vec4 a2;            // kind, p2, p3, p4
+in vec4 a3;            // p5, p6
+out vec2 vLocal;
+flat out vec4 v0; flat out vec4 v1; flat out vec4 v2; flat out vec4 v3;
+void main() {
+  v0 = a0; v1 = a1; v2 = a2; v3 = a3;
+  float px = 1.0 / (frameDpr * cam.z), k = a2.x, reach;
+  if (k < 0.5) reach = max(a0.z, 0.5 * px) + 2.0 * px;          // disc
+  else if (k < 1.5) reach = a0.w;                                 // radial glow
+  else reach = a0.z + a0.w + 2.0 * px;                            // hexagon ring, arc
+  vLocal = corner * reach;
+  vec2 p = (a0.xy + vLocal) * cam.z + cam.xy;
+  vec2 c = p / res * 2.0 - 1.0;
+  gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
+}`
+
+const SHAPE_FS = `#version 300 es
+precision highp float;
+uniform vec3 cam;
+uniform float dpr;
+uniform float frameDpr;
+in vec2 vLocal;
+flat in vec4 v0; flat in vec4 v1; flat in vec4 v2; flat in vec4 v3;
+out vec4 outColor;
+float hexDist(vec2 q, float R) {
+  q = abs(q);
+  return max(q.x, dot(q, vec2(0.5, 0.8660254037844386))) - R * 0.8660254037844386;
+}
+float strokeCover(float d, float widthCss) {
+  float hw = widthCss * 0.5, least = 0.5 / frameDpr, dim = 1.0;
+  if (hw < least) { dim = hw / least; hw = least; }
+  return abs(d) > hw + 1.0 / frameDpr ? 0.0 : clamp((hw - abs(d)) * dpr + 0.5, 0.0, 1.0) * dim;
+}
+void main() {
+  float z = cam.z, k = v2.x, a = v1.a, cover = 0.0;
+  if (k < 0.5) {
+    // A disc as the painter's: its edge over a pixel; smaller than half a device pixel, dimmed by area
+    float r = v0.z * z, least = 0.5 / frameDpr;
+    if (r < least) { a *= (r / least) * (r / least); r = least; }
+    cover = clamp((r - length(vLocal) * z) * dpr + 0.5, 0.0, 1.0);
+  } else if (k < 1.5) {
+    // A radial glow from r0 to r1: three stops' alphas, the middle one at p5 (1: two stops), nothing past r1
+    float len = length(vLocal), r0 = v0.z, r1 = v0.w;
+    if (len > r1) discard;
+    float t = clamp((len - r0) / max(r1 - r0, 1e-6), 0.0, 1.0), m = v3.x;
+    cover = t <= m ? mix(v2.y, v2.z, m > 0.0 ? t / m : 1.0) : mix(v2.z, v2.w, (t - m) / max(1.0 - m, 1e-6));
+  } else if (k < 2.5) {
+    cover = strokeCover(hexDist(vLocal, v0.z) * z, v0.w * z);
+  } else {
+    // An arc from p2, clockwise, p3 round, dashed p5 on and p6 off when p5 isn't 0
+    cover = strokeCover((length(vLocal) - v0.z) * z, v0.w * z);
+    float ang = mod(atan(vLocal.y, vLocal.x) - v2.y, 6.283185307179586);
+    if (ang > v2.z) cover = 0.0;
+    if (v3.x > 0.0 && mod(ang * v0.z, v3.x + v3.y) >= v3.x) cover = 0.0;
+  }
+  outColor = vec4(v1.rgb, 1.0) * a * cover;
+}`
+
+/** Small shapes, one instance each, in their order: discs, radial glows, hexagon rings, arcs */
+export class ShapeLayer implements Layer {
+  private gpu = new Instances(SHAPE_VS, SHAPE_FS, [4, 4, 4, 4], ['a0', 'a1', 'a2', 'a3'])
+  private cam = [0, 0, 1]
+
+  set(data: ArrayLike<number>, count: number, cam: readonly [number, number, number]) {
+    this.cam = [cam[0], cam[1], cam[2]]
+    this.gpu.reserve(count)
+    const d = this.gpu.data
+    for (let i = 0; i < count * 16; i++) d[i] = data[i]
+    this.gpu.count = count
+    this.gpu.dirty = true
+  }
+
+  draw(gl: WebGL2RenderingContext, view: LayerView) {
+    if (!this.gpu.use(gl)) return
+    const u = (n: string) => this.gpu.u(gl, n)
+    gl.uniform2f(u('res'), view.resW, view.resH)
+    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
+    gl.uniform1f(u('frameDpr'), view.frameDpr)
+    gl.uniform1f(u('dpr'), view.dpr)
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.gpu.count)
+  }
+
+  lost() { this.gpu.lost() }
+}

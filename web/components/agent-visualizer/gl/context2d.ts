@@ -22,6 +22,11 @@ export interface AgentBodies {
   agentBodiesLayer(data: ArrayLike<number>, count: number, interior: string, outerAlpha: number): boolean
 }
 
+/** Small shapes as the painter's instanced layer (ShapeLayer): false when it can't */
+export interface Shapes {
+  shapesLayer(data: ArrayLike<number>, count: number): boolean
+}
+
 /** Beams as the painter's instanced layer (BeamLayer): false when it can't */
 export interface Beams {
   beamsLayer(data: ArrayLike<number>, count: number): boolean
@@ -415,6 +420,14 @@ export class GlContext2D {
     const st = this.st
     if (st.b !== 0 || st.c !== 0 || st.a !== st.d || !(st.a > 0) || st.clip || st.alpha !== 1) return false
     this.p.agentBodies(data, count, [st.e, st.f, st.a], interior, outerAlpha)
+    return true
+  }
+
+  /** Small shapes as the painter's instanced layer, as agentBodiesLayer: a plain pan and zoom, no clip */
+  shapesLayer(data: ArrayLike<number>, count: number): boolean {
+    const st = this.st
+    if (st.b !== 0 || st.c !== 0 || st.a !== st.d || !(st.a > 0) || st.clip || st.alpha !== 1) return false
+    this.p.shapes(data, count, [st.e, st.f, st.a])
     return true
   }
 

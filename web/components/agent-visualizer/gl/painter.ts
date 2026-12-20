@@ -13,7 +13,7 @@
  */
 import { VERTEX as FULLSCREEN, blurShader } from '../gl-bloom'
 import { benchProbe } from '@/lib/bench-probe'
-import { AgentBodyLayer, BackdropLayer, BeamLayer, CardLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
+import { AgentBodyLayer, BackdropLayer, BeamLayer, CardLayer, ShapeLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
 
 const VERTEX = `#version 300 es
 uniform vec2 res;
@@ -223,6 +223,9 @@ export class Painter {
   /** Card layers, reused from frame to frame in the order they're asked for */
   private cardLayers: CardLayer[] = []
   private cardsUsed = 0
+  /** Shape layers, as the cards' */
+  private shapeLayers: ShapeLayer[] = []
+  private shapesUsed = 0
   /** Dot layers, reused from frame to frame in the order they're asked for */
   private dotLayers: DotsLayer[] = []
   private dotsUsed = 0
@@ -298,7 +301,7 @@ export class Painter {
     gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.enableVertexAttribArray(2)
     // Made again on this context when it's needed
     this.bloomProgs = null; this.bloomTargets = []
-    this.hexLayer.lost(); this.backdropLayer.lost(); this.agentLayer.lost(); this.beamLayer.lost(); for (const l of this.cardLayers) l.lost(); for (const l of this.dotLayers) l.lost()
+    this.hexLayer.lost(); this.backdropLayer.lost(); this.agentLayer.lost(); this.beamLayer.lost(); for (const l of this.cardLayers) l.lost(); for (const l of this.shapeLayers) l.lost(); for (const l of this.dotLayers) l.lost()
     this.ring = Array.from({ length: 3 }, () => ({ vbo: gl.createBuffer(), ibo: gl.createBuffer(), vCap: 0, iCap: 0 }))
 
     this.atlasTex = gl.createTexture()
@@ -427,7 +430,7 @@ export class Painter {
     // Gradients that change (a color fading) fill the ramp over time: start it again between frames
     if (this.rampNext > RAMP_H * 0.85) { this.rampRows.clear(); this.rampNext = 0 }
     this.nv = 0; this.ni = 0
-    this.marks = []; this.dotsUsed = 0; this.cardsUsed = 0
+    this.marks = []; this.dotsUsed = 0; this.cardsUsed = 0; this.shapesUsed = 0
     this.resW = width; this.resH = height
     this.frameU[3] = dpr
   }
@@ -502,6 +505,14 @@ export class Painter {
     if (count === 0) return
     this.agentLayer.set(data, count, cam, interior, outerAlpha)
     this.layer(this.agentLayer)
+  }
+
+  /** Small shapes as a layer: see ShapeLayer */
+  shapes(data: ArrayLike<number>, count: number, cam: readonly [number, number, number]) {
+    if (count === 0) return
+    const l = this.shapeLayers[this.shapesUsed++] ??= new ShapeLayer()
+    l.set(data, count, cam)
+    this.layer(l)
   }
 
   /** Beams as a layer: see BeamLayer */
