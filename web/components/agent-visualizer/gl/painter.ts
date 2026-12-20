@@ -13,7 +13,7 @@
  */
 import { VERTEX as FULLSCREEN, blurShader } from '../gl-bloom'
 import { benchProbe } from '@/lib/bench-probe'
-import { AgentBodyLayer, BackdropLayer, CardLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
+import { AgentBodyLayer, BackdropLayer, BeamLayer, CardLayer, DotsLayer, HexGridLayer, type Layer } from './layers'
 
 const VERTEX = `#version 300 es
 uniform vec2 res;
@@ -219,6 +219,7 @@ export class Painter {
   private hexLayer = new HexGridLayer()
   private backdropLayer = new BackdropLayer()
   private agentLayer = new AgentBodyLayer()
+  private beamLayer = new BeamLayer()
   /** Card layers, reused from frame to frame in the order they're asked for */
   private cardLayers: CardLayer[] = []
   private cardsUsed = 0
@@ -297,7 +298,7 @@ export class Painter {
     gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.enableVertexAttribArray(2)
     // Made again on this context when it's needed
     this.bloomProgs = null; this.bloomTargets = []
-    this.hexLayer.lost(); this.backdropLayer.lost(); this.agentLayer.lost(); for (const l of this.cardLayers) l.lost(); for (const l of this.dotLayers) l.lost()
+    this.hexLayer.lost(); this.backdropLayer.lost(); this.agentLayer.lost(); this.beamLayer.lost(); for (const l of this.cardLayers) l.lost(); for (const l of this.dotLayers) l.lost()
     this.ring = Array.from({ length: 3 }, () => ({ vbo: gl.createBuffer(), ibo: gl.createBuffer(), vCap: 0, iCap: 0 }))
 
     this.atlasTex = gl.createTexture()
@@ -501,6 +502,13 @@ export class Painter {
     if (count === 0) return
     this.agentLayer.set(data, count, cam, interior, outerAlpha)
     this.layer(this.agentLayer)
+  }
+
+  /** Beams as a layer: see BeamLayer */
+  beams(data: ArrayLike<number>, count: number, cam: readonly [number, number, number]) {
+    if (count === 0) return
+    this.beamLayer.set(data, count, cam)
+    this.layer(this.beamLayer)
   }
 
   /** Tool cards as a layer: see CardLayer */

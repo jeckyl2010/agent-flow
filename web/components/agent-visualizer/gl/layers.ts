@@ -519,3 +519,122 @@ export class CardLayer implements Layer {
 
   lost() { this.gpu.lost() }
 }
+
+// ── Beams ─────────────────────────────────────────────────────────────────────────
+
+const BEAM_SEGMENTS = 16
+const BEAM_VS = `#version 300 es
+uniform vec2 res;
+uniform vec3 cam;
+uniform float frameDpr;
+in vec4 a0;            // from x, y; first control point x, y (the drawing's units)
+in vec4 a1;            // second control point x, y; to x, y
+in vec4 a2;            // the color, premultiplied
+in vec2 a3;            // the width at its start and at its end
+out float vDist;       // how far into the fringe, CSS pixels
+flat out float vCore;
+flat out vec4 vColor;
+const float SEG = ${BEAM_SEGMENTS}.0;
+vec2 bez(float t) {
+  float m = 1.0 - t;
+  return m * m * m * a0.xy + 3.0 * m * m * t * a0.zw + 3.0 * m * t * t * a1.xy + t * t * t * a1.zw;
+}
+// The ribbon's sample i: its middle and its half width across, as the CPU worked them out (a short
+// chord either side of t for the direction)
+void sampleAt(float i, out vec2 p, out vec2 n) {
+  float t = i / SEG;
+  float hw = (a3.x + (a3.y - a3.x) * t) * 0.5;
+  vec2 d = bez(min(1.0, t + 0.001)) - bez(max(0.0, t - 0.001));
+  float len = length(d);
+  d = len > 0.0 ? d / len : vec2(1.0, 0.0);
+  p = bez(t) * cam.z + cam.xy;
+  n = vec2(-d.y, d.x) * hw * cam.z;
+}
+vec2 side(float i, float s) { vec2 p, n; sampleAt(clamp(i, 0.0, SEG), p, n); return p + n * s; }
+vec2 outward(vec2 e) { float l = length(e); return l > 0.0 ? vec2(-e.y, e.x) / l : vec2(0.0); }
+// A corner of the outline (left side forward, right side back): its fringe's outer point, along the
+// mean of its two edges' normals, a device pixel, mitred as the painter's
+vec2 fringeAt(float i, float s) {
+  vec2 here = side(i, s), prev, next;
+  if (s > 0.0) { prev = i <= 0.0 ? side(0.0, -1.0) : side(i - 1.0, 1.0); next = i >= SEG ? side(SEG, -1.0) : side(i + 1.0, 1.0); }
+  else { prev = i >= SEG ? side(SEG, 1.0) : side(i + 1.0, -1.0); next = i <= 0.0 ? side(0.0, 1.0) : side(i - 1.0, -1.0); }
+  vec2 o0 = outward(here - prev), o1 = outward(next - here);
+  vec2 mn = o0 + o1;
+  float ml = length(mn);
+  mn = ml < 1e-6 ? o1 : mn / ml;
+  float miter = min(2.0, 1.0 / max(0.5, dot(mn, o1)));
+  return here + mn * miter / frameDpr;
+}
+void main() {
+  vColor = a2;
+  int id = gl_VertexID;
+  vec2 pos;
+  vDist = 0.0;
+  vCore = 0.0;
+  if (id >= ${BEAM_SEGMENTS} * 18) {
+    // The ends' fringes: across the end (cap 0) and the start (cap 1), between the corners' points
+    int k = id - ${BEAM_SEGMENTS} * 18, cap = k / 6, v = k - cap * 6;
+    float i = cap == 0 ? SEG : 0.0;
+    int corner = v == 0 || v == 3 ? 0 : v == 1 ? 1 : v == 2 || v == 4 ? 2 : 3;
+    // 0: left, 1: right, 2: right's outer, 3: left's outer
+    float s = corner == 0 || corner == 3 ? 1.0 : -1.0;
+    bool outer = corner >= 2;
+    pos = outer ? fringeAt(i, s) : side(i, s);
+    vDist = outer ? 1.0 / frameDpr : 0.0;
+  } else {
+    int seg = id / 18, within = id - seg * 18, band = within / 6, v = within - band * 6;
+    // A quad of the band between two columns: outer left, left, right, outer right
+    bool second = v == 2 || v == 4 || v == 5;
+    bool atB = v == 1 || v == 2 || v == 4;
+    int col = atB ? band + 1 : band;
+    float i = float(seg + (second ? 1 : 0));
+    float s = col <= 1 ? 1.0 : -1.0;
+    vCore = band == 1 ? 1.0 : 0.0;
+    bool outer = col == 0 || col == 3;
+    pos = outer ? fringeAt(i, s) : side(i, s);
+    vDist = outer ? 1.0 / frameDpr : 0.0;
+  }
+  vec2 c = pos / res * 2.0 - 1.0;
+  gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
+}`
+
+const BEAM_FS = `#version 300 es
+precision highp float;
+uniform float dpr;
+in float vDist;
+flat in float vCore;
+flat in vec4 vColor;
+out vec4 outColor;
+void main() {
+  // Whole inside, as the polygon's own triangles; its fringe half at the edge, gone half a pixel out
+  float cover = vCore > 0.5 ? 1.0 : clamp(0.5 - vDist * dpr, 0.0, 1.0);
+  outColor = vColor * cover;
+}`
+
+/** Tapered beams, one instance each, their ribbons built on the GPU, in their order */
+export class BeamLayer implements Layer {
+  private gpu = new Instances(BEAM_VS, BEAM_FS, [4, 4, 4, 2], ['a0', 'a1', 'a2', 'a3'], false)
+  private cam = [0, 0, 1]
+
+  /** This frame's beams, 14 numbers each: from, two control points, to; the color premultiplied; the widths */
+  set(data: ArrayLike<number>, count: number, cam: readonly [number, number, number]) {
+    this.cam = [cam[0], cam[1], cam[2]]
+    this.gpu.reserve(count)
+    const d = this.gpu.data
+    for (let i = 0; i < count * 14; i++) d[i] = data[i]
+    this.gpu.count = count
+    this.gpu.dirty = true
+  }
+
+  draw(gl: WebGL2RenderingContext, view: LayerView) {
+    if (!this.gpu.use(gl)) return
+    const u = (n: string) => this.gpu.u(gl, n)
+    gl.uniform2f(u('res'), view.resW, view.resH)
+    gl.uniform3f(u('cam'), this.cam[0], this.cam[1], this.cam[2])
+    gl.uniform1f(u('frameDpr'), view.frameDpr)
+    gl.uniform1f(u('dpr'), view.dpr)
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, BEAM_SEGMENTS * 18 + 12, this.gpu.count)
+  }
+
+  lost() { this.gpu.lost() }
+}
