@@ -329,8 +329,27 @@ export class Painter {
   }
 
   /** Every picture forgotten, to be drawn into the atlas again as it's next needed */
+  /** fillText's fast way to text it has drawn: font, baseline, zoom step, then the string */
+  private textFront = new Map<string, Map<CanvasTextBaseline, Map<number, Map<string, Sprite & { advance: number }>>>>()
+  private fontInfo = new Map<string, { ratio: number }>()
+  private lastS = NaN
+  private lastQ = 1
+  /** A font's size to the nearest quarter pixel, as fillText draws it: the rest of the way, a scale */
+  private fontEven(font: string) {
+    let f = this.fontInfo.get(font)
+    if (!f) {
+      const px = /(\d*\.?\d+)px/.exec(font)
+      let ratio = 1
+      if (px) { const size = parseFloat(px[1]), even = Math.max(0.25, Math.round(size * 4) / 4); if (even !== size) ratio = size / even }
+      f = { ratio }
+      if (this.fontInfo.size > 500) this.fontInfo.clear()
+      this.fontInfo.set(font, f)
+    }
+    return f
+  }
+
   private clearAtlas() {
-    this.glyphs.clear(); this.shelfX = this.shelfY = this.shelfH = 0
+    this.glyphs.clear(); this.textFront.clear(); this.shelfX = this.shelfY = this.shelfH = 0
     this.pending = []
   }
 
@@ -970,6 +989,19 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
     color: string, alpha = 1, scale = 1, shadow?: { color: string; blur: number },
   ) {
     if (!str) return
+    // Text without a shadow drawn before at this font, baseline and zoom step: found by nested
+    // lookups, with no key to build and the font's size parsed once
+    if (!shadow) {
+      const f = this.fontEven(font), s = scale * f.ratio
+      const q = s === this.lastS ? this.lastQ : (this.lastQ = quantize(this.lastS = s))
+      const sp = this.textFront.get(font)?.get(baseline)?.get(q)?.get(str)
+      if (sp) {
+        const dx = align === 'center' ? -sp.advance / 2 : align === 'right' || align === 'end' ? -sp.advance : 0
+        this.image(sp, x + dx * s, y, s, alpha, color)
+        return
+      }
+    }
+    const font0 = font
     // A size that changes smoothly (an icon breathing with its node): drawn at the nearest quarter
     // pixel and scaled the rest of the way, so it reuses a picture
     const px = /(\d*\.?\d+)px/.exec(font)
@@ -1006,6 +1038,15 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
       ;(sp as Sprite & { advance?: number }).advance = m.width
     }
     const advance = (sp as Sprite & { advance?: number }).advance ?? 0
+    if (!shadow) {
+      const byFont = this.textFront.get(font0) ?? new Map<CanvasTextBaseline, Map<number, Map<string, Sprite & { advance: number }>>>()
+      this.textFront.set(font0, byFont)
+      const byBase = byFont.get(baseline) ?? new Map<number, Map<string, Sprite & { advance: number }>>()
+      byFont.set(baseline, byBase)
+      const byQ = byBase.get(q) ?? new Map<string, Sprite & { advance: number }>()
+      byBase.set(q, byQ)
+      byQ.set(str, sp as Sprite & { advance: number })
+    }
     const dx = align === 'center' ? -advance / 2 : align === 'right' || align === 'end' ? -advance : 0
     if (shadow) this.image(sp, x + dx * scale, y, scale, alpha * rgba(color)[3])
     else this.image(sp, x + dx * scale, y, scale, alpha, color)
@@ -1037,21 +1078,36 @@ export function stripTriangles(n: number): Uint16Array {
   return t
 }
 
+const fans = new Map<number, Uint16Array>()
+/** A convex polygon's fan from its first corner: n - 2 triangles */
+export function fanTriangles(n: number): Uint16Array {
+  let t = fans.get(n)
+  if (!t) {
+    t = new Uint16Array((n - 2) * 3)
+    for (let i = 1; i < n - 1; i++) { t[3 * i - 3] = 0; t[3 * i - 2] = i; t[3 * i - 1] = i + 1 }
+    fans.set(n, t)
+  }
+  return t
+}
+
 /**
  * Triangles covering a simple polygon, by clipping its ears: a fan where it's convex, as most
  * are. Indices into its vertices, three a triangle
  */
-function triangulate(xy: ArrayLike<number>, n: number, ccw: boolean): number[] {
+function triangulate(xy: ArrayLike<number>, n: number, ccw: boolean): ArrayLike<number> {
+  // Convex, as most are: the fan from the first corner, its indices made once for each size
+  const s = ccw ? 1 : -1
+  let convex = true
+  for (let i = 0; i < n; i++) {
+    const a = i, b = i + 1 < n ? i + 1 : i + 1 - n, c = i + 2 < n ? i + 2 : i + 2 - n
+    const t = (xy[2 * b] - xy[2 * a]) * (xy[2 * c + 1] - xy[2 * a + 1]) - (xy[2 * b + 1] - xy[2 * a + 1]) * (xy[2 * c] - xy[2 * a])
+    if (t * s < -1e-9) { convex = false; break }
+  }
+  if (convex) return fanTriangles(n)
   const out: number[] = []
   const cross = (a: number, b: number, c: number) =>
     (xy[2 * b] - xy[2 * a]) * (xy[2 * c + 1] - xy[2 * a + 1]) - (xy[2 * b + 1] - xy[2 * a + 1]) * (xy[2 * c] - xy[2 * a])
   const turn = (a: number, b: number, c: number) => (ccw ? cross(a, b, c) : -cross(a, b, c))
-  let convex = true
-  for (let i = 0; i < n && convex; i++) if (turn(i, (i + 1) % n, (i + 2) % n) < -1e-9) convex = false
-  if (convex) {
-    for (let i = 1; i < n - 1; i++) out.push(0, i, i + 1)
-    return out
-  }
   const idx = Array.from({ length: n }, (_, i) => i)
   const inside = (p: number, a: number, b: number, c: number) =>
     turn(a, b, p) >= 0 && turn(b, c, p) >= 0 && turn(c, a, p) >= 0

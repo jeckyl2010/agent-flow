@@ -3,7 +3,21 @@ import { COLORS } from '@/lib/colors'
 import { measureTextCached } from './render-cache'
 
 /** Truncate text with ellipsis to fit within maxWidth pixels */
+/** truncateText's answers, by font, width and text: labels are cut the same way frame after frame */
+const truncated = new Map<string, string>()
+
 export function truncateText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  const key = ctx.font + '|' + maxWidth + '|' + text
+  let out = truncated.get(key)
+  if (out === undefined) {
+    out = truncateUncached(ctx, text, maxWidth)
+    if (truncated.size > 2000) truncated.clear()
+    truncated.set(key, out)
+  }
+  return out
+}
+
+function truncateUncached(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
   if (measureTextCached(ctx, text) <= maxWidth) return text
   let lo = 0, hi = text.length
   while (lo < hi) {

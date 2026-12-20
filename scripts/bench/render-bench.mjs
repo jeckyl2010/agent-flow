@@ -165,7 +165,7 @@ async function main() {
         const seen = new Set()
         for (let id = profile.samples[i]; id !== undefined; id = parent.get(id)) {
           const name = byId.get(id).callFrame.functionName
-          if (/^(draw|update|animate|detect|end$|begin$|uploadAtlas|bloom)/.test(name) && !seen.has(name)) { seen.add(name); incl.set(name, (incl.get(name) ?? 0) + (dt[i] ?? 0)) }
+          if (INCL.test(name) && !seen.has(name)) { seen.add(name); incl.set(name, (incl.get(name) ?? 0) + (dt[i] ?? 0)) }
         }
       }
       inclusive = [...incl].toSorted((a, b) => b[1] - a[1]).slice(0, 30).map(([k, us]) => `${(us / wall / 1000).toFixed(2).padStart(6)} ms/s  ${k}`)
@@ -200,6 +200,9 @@ async function main() {
   console.log(JSON.stringify(results, null, 2))
   browser.close()
 }
+
+/** Which functions --profile adds up inclusively: AF_INCL, a regular expression, or the draw functions */
+const INCL = new RegExp(process.env.AF_INCL || '^(draw|update|animate|detect|end$|begin$|uploadAtlas|bloom)')
 
 /** The kernel's per-process accounting (rusage.c, built once next to the profile): pid → counters */
 let rusageBin
