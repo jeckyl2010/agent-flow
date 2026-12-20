@@ -2,6 +2,7 @@ import { POPUP } from '@/lib/agent-types'
 import { COLORS } from '@/lib/colors'
 import { ToolContentRenderer } from './tool-content-renderer'
 import { PanelHeader, DetailPopup } from './shared-ui'
+import { backgroundText } from '@/lib/background-work'
 
 interface ToolDetailPopupProps {
   tool: {
@@ -17,6 +18,7 @@ interface ToolDetailPopupProps {
     unasked?: boolean
     background?: boolean
     taskId?: string
+    backgroundReason?: string
   }
   position: { x: number; y: number }
   onClose: () => void
@@ -38,9 +40,9 @@ export function ToolDetailPopup({ tool, position, onClose }: ToolDetailPopupProp
           {tool.state}
         </span>
         {tool.background && tool.state === 'running' && (
-          <span className="text-[8px] font-mono px-1 rounded" title={`Returned before its result and runs on as a background task${tool.taskId ? ` (${tool.taskId})` : ''}; the result arrives as a task notification`}
+          <span className="text-[8px] font-mono px-1 rounded" title={backgroundText(tool.backgroundReason, tool.taskId)}
             style={{ color: COLORS.tool_calling, border: `1px solid ${COLORS.tool_calling}40` }}>
-            background
+            {tool.backgroundReason && tool.backgroundReason !== 'started' ? `background · ${tool.backgroundReason}` : 'background'}
           </span>
         )}
         {tool.unasked && (

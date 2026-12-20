@@ -8,7 +8,8 @@ import { COLORS, endReasonStyle } from '@/lib/colors'
 import { AGENT_SPAWN_DISTANCE } from '@/lib/canvas-constants'
 import { asWorkflow, latestOfRun, WORKFLOW_STEP_ANGLE } from '@/lib/workflow'
 import { pushTimelineBlock, type ProcessEventContext, type MutableEventState } from './process-event'
-import { edgeId, asString, asBoolean } from './types'
+import { edgeId, asString, asBoolean, asNumber } from './types'
+import { agentWindow } from '@/lib/context-window'
 import { addMarker, findMain } from './handle-session-events'
 
 export function handleAgentSpawn(
@@ -45,7 +46,7 @@ export function handleAgentSpawn(
       ...existing,
       state: 'idle',
       ...(task ? { task } : {}),
-      ...(model ? { model, tokensMax: ctx.getContextWindowSize(model) } : {}),
+      ...(model ? { model, ...agentWindow(model, undefined, existing.measuredWindow, ctx.getContextWindowSize(model)) } : {}),
       ...(runtime ? { runtime } : {}),
       // A workflow run started again reuses its agents' names: they belong to the new run now
       ...(workflow ? { workflow } : {}),
@@ -263,11 +264,10 @@ export function handleModelDetected(
   const model = asString(payload.model)
   const agent = state.agents.get(agentName)
   if (agent) {
-    state.agents.set(agentName, {
-      ...agent,
-      model,
-      tokensMax: ctx.getContextWindowSize(model),
-    })
+    // The window Claude Code named for this model stands over the family's guess
+    const window = agentWindow(model, asNumber(payload.contextWindow), agent.measuredWindow, ctx.getContextWindowSize(model))
+    const { measuredWindow: _old, ...rest } = agent
+    state.agents.set(agentName, { ...rest, model, ...window })
   }
 }
 

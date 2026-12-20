@@ -7,10 +7,13 @@
  * one, every moment is the most specific thing happening: a permission dialog, then a subagent
  * running, then a tool, and otherwise the model thinking and writing. Between turns, work left
  * running in the background is what you wait on: a background subagent, or a workflow the Stop hook
- * lists as left running, then an MCP call that went on in the background (2.1.319).
+ * lists as left running, then a call that went on in the background: an MCP call (2.1.319), or a
+ * shell command moved there while it ran, until your next message. Not one started there, as often
+ * a dev server or a watch.
  */
 import { HIDDEN_TOOLS, PERMISSION_PROMPT, parseInterruption, waitingForOf, type SimulationEvent, type TurnInterruption } from './agent-types'
 import { findModel } from './eco-impact'
+import { isAwaitedBackground } from './background-work'
 
 export type TimeKind = 'thinking' | 'tools' | 'subagents' | 'permission' | 'waiting'
 
@@ -210,10 +213,13 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
   const out = new Map<string, SubagentRun>()
   /** Tasks the dispatch named, for the spawn that follows it */
   const dispatched = new Map<string, string>()
-  /** The main agent's MCP calls that went on in the background, by task (or tool), until their
-   *  task notification ends them: a count each, as a key may repeat */
-  const backgroundCalls = new Map<string, number>()
-  const backgroundKey = (p: Record<string, unknown>) => str(p.taskId) || `tool:${str(p.tool)}`
+  /** The main agent's calls that went on in the background and are waited on, until their task
+   *  notification ends them. By task, as the command hooks and the transcript can both report the
+   *  same call; a call with no task by its tool, counted, as that key may repeat. A shell command
+   *  moved there counts only until your next message: by then you've stopped waiting on it, and it
+   *  may be a dev server that runs all session */
+  const backgroundCalls = new Map<string, { count: number; untilTurn: boolean }>()
+  const backgroundKey = (p: Record<string, unknown>) => (str(p.taskId) ? `task:${str(p.taskId)}` : `tool:${str(p.tool)}`)
   /** What the main conversation's latest turn left running, as its Stop hook listed it: until the
    *  next turn starts, a workflow's status ends it or the session ends: the workflows still running */
   const workflowsLeft = new Set<string>()
@@ -230,7 +236,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
     // Between turns, a background subagent still out is the one working: you wait on it
     if (!inTurn) {
       if ([...out.values()].some(r => r.background) || workflowsLeft.size > 0) return 'subagents'
-      // An MCP call in the background is a tool still at work
+      // A call in the background is a tool still at work
       return backgroundCalls.size > 0 ? 'tools' : 'waiting'
     }
     if (waitingPermission) return 'permission'
@@ -354,6 +360,7 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
         if (p.role === 'user') {
           // Your message answers whatever the session waited on, where a 'busy' went unseen
           waitingOn = undefined
+          for (const [key, call] of backgroundCalls) if (call.untilTurn) backgroundCalls.delete(key)
           beginTurn(e.time, str(p.content) || undefined)
         }
         break
@@ -380,8 +387,13 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
         waitingPermission = false
         // Returned before its result: it runs on in the background
         if (p.background === true && p.isError !== true) {
-          const key = backgroundKey(p)
-          backgroundCalls.set(key, (backgroundCalls.get(key) ?? 0) + 1)
+          // A command started there may be a dev server that runs all session: not waited on
+          const reason = str(p.backgroundReason) || undefined
+          if (isAwaitedBackground(reason)) {
+            const key = backgroundKey(p)
+            const count = key.startsWith('task:') ? 1 : (backgroundCalls.get(key)?.count ?? 0) + 1
+            backgroundCalls.set(key, { count, untilTurn: reason !== undefined })
+          }
           if (str(p.toolUseId)) backgroundScripts.add(str(p.toolUseId))
         }
         break
@@ -415,8 +427,8 @@ export function timeHorizon(events: readonly SimulationEvent[], now: number): Ti
       case 'tool_background_end': {
         backgroundScripts.delete(str(p.toolUseId))
         const key = backgroundKey(p)
-        const left = (backgroundCalls.get(key) ?? 0) - 1
-        if (left > 0) backgroundCalls.set(key, left)
+        const call = backgroundCalls.get(key)
+        if (call && call.count > 1) backgroundCalls.set(key, { ...call, count: call.count - 1 })
         else backgroundCalls.delete(key)
         break
       }

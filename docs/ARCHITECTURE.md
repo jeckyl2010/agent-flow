@@ -57,6 +57,7 @@ A session can be seen by all three Claude Code sources at once. Each fact has on
 | Permission requests | the mod, when the dialog shows | guessed: a tool call pending for a while with the file quiet |
 | Usage, cost, context fill, rate limits | the mod, as the API measured them | the transcript's `message.usage` |
 | Compactions | the mod, as they start and end | the transcript's `compact_boundary`, after the fact |
+| An agent's context window | the mod: `session.measure` for the main conversation, the classic hooks for a subagent | the command hooks (2.1.345), else the model's family |
 | The prompt cache | the mod, as the engine keeps it | the requests' cache usage, worked out |
 | Streaming answers and thinking | the mod | the transcript, entry by entry |
 | What the context holds (system prompt, messages, results) | the transcript | the transcript |
@@ -108,10 +109,24 @@ changes.
 - **Background subagents** without the mod: an Agent call answered `Async agent launched` sent its
   agent to the background, and the `<task-notification>` naming that call ends it
   (`transcript-parser.ts`).
-- **MCP calls in the background**: neither the mod API nor the hooks report them. An MCP call whose
-  result says it was moved to or is running in "the background as task <id>" is kept running on
-  the canvas, and a `<task-notification>` naming its call or task ends it. The mod and the
-  transcript parser read the same text (`MCP_BACKGROUND` in both).
+- **Calls in the background**: no event says a call went on in the background, so each source
+  reads its result. An MCP call whose result says it was moved to or is running in "the background
+  as task <id>" (`MCP_BACKGROUND`, in the mod and the transcript parser), and a shell command
+  (Bash, PowerShell) whose result has a `backgroundTaskId` (the mod's tool result, the command
+  hook's `tool_response`, the transcript's `toolUseResult`; `background-calls.ts`, and
+  `shellBackground` in the mod) are kept running on the canvas. A `<task-notification>` naming
+  its call or task ends it, read in the agent's own transcript too, as a subagent's commands report
+  to it. A shell result also says why it went there, as `backgroundReason`: `started` there
+  (`run_in_background`), or moved there at its `timeout`, by `you` (Ctrl+B), for a `message`
+  or a subagent's report, and so on. Most of those reasons are internal fields the mod API leaves
+  out: a call that asked for no background and says no more is `moved`. A command that ends with
+  its agent's final response (`backgroundEndsWithFinalResponse`, a synchronous subagent's) gets
+  no notification, and ends with its agent as `killed`: in the transcript parser at the parent's
+  Agent result, or, as the two transcripts are read apart, when its own line is read later with a
+  timestamp from before that result. On the command hooks alone no notification arrives either:
+  the host ends a main-conversation command once the Stop hook's `background_tasks` no longer
+  lists it running (`endedShellTasks`), and a subagent's that ends with it at its SubagentStop.
+  The hooks and the transcript can both end one: the web drops the second end.
 - **A workflow's stop or pause** (mod only, as only the mod shows a workflow's agents): a Workflow
   call's result gives its run and task, and a notification for that task sets the run's status:
   `paused` where it says how to resume the run, else its `<status>`.
@@ -131,8 +146,11 @@ changes.
 - **The time horizon between turns** (`time-horizon.ts`) counts as work what you wait on: a
   background subagent until it returns, a workflow from the Stop list until its run's status ends
   it,
-  and an MCP call in the background until its notification. Not a shell or a monitor from the
-  list: it is as often a dev server or a watch that runs all session. Each turn's list replaces
+  and a call in the background until its notification: an MCP call, or a shell command moved
+  there, until your next message (`npm run dev` is moved at its timeout too). Not a command
+  started there, nor a shell or a monitor from the list: it is as often a dev server or a watch
+  that runs all session. Calls are kept by task, as the command hooks and the transcript both
+  report a shell command. Each turn's list replaces
   the last, and a turn that ends without one leaves none.
 
 ### Code Mode
@@ -190,12 +208,22 @@ never ends one of the model's shell calls.
   transcript records the speed; the mod API's `TurnUsage` doesn't declare it, so a mod-fed
   subagent is priced fast only where the engine passes the API's field on. The session's total
   comes from Claude Code's own cost, which counts it either way.
-- **The context window** without the mod: from the model's family (`context-window.ts`). An ID
-  Claude Code doesn't recognize, such as a gateway's `claude-sonnet-latest`, gets 1M, and
-  `CLAUDE_CODE_MAX_CONTEXT_TOKENS` sets it for one that starts with `claude-`;
-  `CLAUDE_CODE_DISABLE_1M_CONTEXT` caps every window at 200K. The VS Code extension alone reads
-  both, from the environment or the user's settings. With the mod, `SessionMeasure` gives the real
-  window.
+- **The context window**: since 2.1.345 the tool, permission, Stop and SubagentStop hooks name the
+  model and `context_window.context_window_size`, a subagent's its own. The host sends it as a
+  `model_detected` with `contextWindow` (its model without the hook's `[1m]` tag), from the
+  command hooks, or from the mod, which hears them through `classic.*` and sends `AgentWindow`; with
+  the mod, `SessionMeasure` gives the main conversation's too. The web keeps a named window while
+  the agent's model stays (`agentWindow`), so the transcript naming the same model doesn't put
+  the guess back. Before 2.1.345, or before the first hook: from the model's family
+  (`context-window.ts`). An ID Claude Code doesn't recognize, such as a gateway's
+  `claude-sonnet-latest`, gets 1M, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` sets it for one that
+  starts with `claude-`; `CLAUDE_CODE_DISABLE_1M_CONTEXT` caps every window at 200K. The VS Code
+  extension alone reads both, from the environment or the user's settings.
+- **A subagent's report** without the mod: the SubagentStop hook's `last_assistant_message`, which
+  since 2.1.353 holds the report a subagent handed back through a tool (`SubagentHandback`).
+- **What you attached**: the images and documents of a user message, from the transcript's
+  `image` and `document` blocks (not a tool's screenshot, which is inside its result), sent with
+  the message as `attachments` and shown on it in the transcript.
 - **The system prompt's size**: from the `api-request-shape` records in the transcript, or a flat
   5,000 tokens where a transcript has none.
 - **Token counts of messages and tool results**: estimated from their text (`token-estimator.ts`).

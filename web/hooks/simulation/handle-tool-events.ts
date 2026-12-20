@@ -132,9 +132,11 @@ export function handleToolCallEnd(
   const readOnly = payload.readOnly === true
   const blocked = isError && payload.blocked === true
   const unasked = blocked && payload.unasked === true
-  // An MCP call that returned before its result: it goes on in the background, the agent with it
+  // A call that returned before its result (an MCP call, a shell command started in or moved to the
+  // background): it goes on there, the agent with it
   const background = !isError && payload.background === true
   const taskId = typeof payload.taskId === 'string' ? payload.taskId : undefined
+  const backgroundReason = optString(payload.backgroundReason)
   const toolUseId = optString(payload.toolUseId)
   const toolsUsed = asStringArray(payload.toolsUsed)
   // A call a Code Mode script made, ending while the script runs on: its agent is still in the
@@ -168,7 +170,7 @@ export function handleToolCallEnd(
     for (const [id, tc] of candidates) {
       if (tc.agentId === agentName && tc.toolName === toolName && tc.state === 'running' && !tc.background && (byId || !tc.toolUseId)) {
         if (background) {
-          state.toolCalls.set(id, { ...tc, background: true, ...(taskId ? { taskId } : {}), result, tokenCost })
+          state.toolCalls.set(id, { ...tc, background: true, ...(taskId ? { taskId } : {}), ...(backgroundReason ? { backgroundReason } : {}), result, tokenCost })
           break
         }
         state.toolCalls.set(id, {
@@ -224,7 +226,7 @@ export function handleToolCallEnd(
     appendConversation(state.conversations, agentName, {
       type: 'tool_result',
       content: background
-        ? `< in the background${taskId ? ` as task ${taskId}` : ''}`
+        ? `< ${backgroundReason === 'started' || !backgroundReason ? 'in the background' : 'moved to the background'}${taskId ? ` as task ${taskId}` : ''}`
         : `< ${result}${tokenCost ? ` (${tokenCost} tokens)` : ''}`,
       timestamp: currentTime,
       toolName,
@@ -262,6 +264,8 @@ export function handleToolBackgroundEnd(
       break
     }
   }
+  // Ended already: the command hooks and the transcript can both report a shell command's end
+  if (!found && taskId && [...state.toolCalls.values()].some(tc => tc.taskId === taskId && tc.agentId === agentName && tc.state !== 'running')) return
   if (found) {
     const [id, tc] = found
     state.toolCalls.set(id, {

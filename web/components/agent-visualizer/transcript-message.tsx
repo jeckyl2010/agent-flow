@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { COLORS } from '@/lib/colors'
 import { ToolContentRenderer } from './tool-content-renderer'
 import type { ConversationMessage } from '@/hooks/simulation/types'
+import { attachmentsLabel } from '@/lib/background-work'
 
 // ─── Shared message rendering utilities ──────────────────────────────────────
 
@@ -32,7 +33,15 @@ export function TranscriptMessage({ message, compact = false, searchQuery, assis
             border: `1px solid ${COLORS.userMsgBorder}`,
           }}
         >
-          <div className="text-[9px] mb-1 font-semibold tracking-wider" style={{ color: COLORS.userLabel }}>USER</div>
+          <div className="text-[9px] mb-1 font-semibold tracking-wider flex items-center gap-1.5" style={{ color: COLORS.userLabel }}>
+            USER
+            {message.attachments && (
+              <span className="font-normal tracking-normal px-1 rounded" title="Sent with this message"
+                style={{ border: `1px solid ${COLORS.userMsgBorder}` }}>
+                📎 {attachmentsLabel(message.attachments)}
+              </span>
+            )}
+          </div>
           <div style={{ color: COLORS.userText }} className="whitespace-pre-wrap break-words">
             <HighlightText text={message.content} query={searchQuery} />
           </div>

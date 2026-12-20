@@ -63,7 +63,7 @@ export function handleSessionMeasure(
   const autoCompact = typeof payload.autoCompact === 'boolean' ? payload.autoCompact : main.autoCompact
   state.agents.set(main.id, {
     ...main,
-    ...(window > 0 ? { tokensMax: window } : {}),
+    ...(window > 0 ? { tokensMax: window, ...(main.model ? { measuredWindow: { model: main.model, size: window } } : {}) } : {}),
     // Where auto-compaction is off there is no point it compacts at
     compactThreshold: autoCompact === false ? undefined : optNumber(payload.compactThreshold) ?? main.compactThreshold,
     idleCompactMin: optNumber(payload.idleCompactMin) ?? main.idleCompactMin,

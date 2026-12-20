@@ -85,3 +85,36 @@ test('an MCP call that never ends stops counting at the session’s end', () => 
   assert.equal(h.totals.tools, 21)
   assert.equal(h.totals.waiting, 70)
 })
+
+/** The main agent's shell command returns at 3 in the background; its turn ends at 10, and the task
+ *  notification ends the command at 60 */
+function backgrounded(reason: string): SimulationEvent[] {
+  return [
+    ev(0, 'agent_spawn', { name: 'orchestrator', isMain: true }),
+    ev(0, 'message', { role: 'user' }),
+    ev(2, 'tool_call_start', { tool: 'Bash' }),
+    ev(3, 'tool_call_end', { tool: 'Bash', background: true, taskId: 'b7', backgroundReason: reason }),
+    ev(10, 'model_step', { stopReason: 'end_turn', usage: { output_tokens: 0 } }),
+    ev(60, 'tool_background_end', { tool: 'Bash', taskId: 'b7', status: 'completed' }),
+  ]
+}
+
+test('a command moved to the background counts as a tool at work after the turn ends, until its notification', () => {
+  assert.deepEqual(timeHorizon(backgrounded('timeout'), 100).totals, { thinking: 9, tools: 51, subagents: 0, permission: 0, waiting: 40 })
+})
+
+test('a command reported by both the command hooks and the transcript is one task: one notification ends it', () => {
+  const events = backgrounded('timeout')
+  events.splice(4, 0, ev(3, 'tool_call_end', { tool: 'Bash', background: true, taskId: 'b7', backgroundReason: 'timeout' }))
+  assert.deepEqual(timeHorizon(events, 100).totals, { thinking: 9, tools: 51, subagents: 0, permission: 0, waiting: 40 })
+})
+
+test('a command moved to the background counts only until your next message, as a dev server moved at its timeout runs on', () => {
+  const events = backgrounded('timeout').filter(e => e.type !== 'tool_background_end')
+  events.push(ev(40, 'message', { role: 'user', content: 'thanks' }), ev(45, 'model_step', { stopReason: 'end_turn', usage: { output_tokens: 0 } }))
+  assert.deepEqual(timeHorizon(events, 100).totals, { thinking: 14, tools: 31, subagents: 0, permission: 0, waiting: 55 })
+})
+
+test('a command started in the background, as a dev server is, leaves the time between turns yours', () => {
+  assert.deepEqual(timeHorizon(backgrounded('started'), 100).totals, { thinking: 9, tools: 1, subagents: 0, permission: 0, waiting: 90 })
+})

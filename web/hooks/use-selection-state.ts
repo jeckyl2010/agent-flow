@@ -14,6 +14,7 @@ export interface ToolDataSnapshot {
   unasked?: boolean
   background?: boolean
   taskId?: string
+  backgroundReason?: string
 }
 
 export interface DiscoveryDataSnapshot {
@@ -106,7 +107,7 @@ export function useSelectionState(deps: {
         setSelectedToolData({
           id: tool.id, toolName: tool.toolName, state: tool.state, args: tool.args,
           result: tool.result, tokenCost: tool.tokenCost, inputData: tool.inputData, readOnly: tool.readOnly,
-          blocked: tool.blocked, unasked: tool.unasked, background: tool.background, taskId: tool.taskId,
+          blocked: tool.blocked, unasked: tool.unasked, background: tool.background, taskId: tool.taskId, backgroundReason: tool.backgroundReason,
         })
       }
     } else {

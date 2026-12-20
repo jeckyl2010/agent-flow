@@ -28,8 +28,8 @@ Code.
   leaves a mark.
 - **The footprint.** Energy and emissions of the requests, after
   [EcoLogits](https://ecologits.ai), at the grid of the region where they ran.
-- **Timeline, transcript and files.** Every agent's activity over time, the conversation, and
-  which files got the most attention.
+- **Timeline, transcript and files.** Every agent's activity over time, the conversation (with the
+  images and documents you sent), and which files got the most attention.
 
 ![The time horizon: where the session's time went, the prompt cache and when the context will compact](docs/screenshots/time-horizon.jpg)
 
@@ -80,8 +80,11 @@ and transcripts only let Agent Flow guess. With it you get:
 - agent teams, workflow runs (and when one is stopped or paused, or one of its agents is stopped
   while the run goes on), resumed subagents, forks, background agents, messages between agents,
   and the advisor's calls
-- MCP calls that go on in the background (a call still running after two minutes, or an MCP
-  task its server runs), kept on the canvas until their result arrives
+- MCP calls and shell commands that go on in the background (an MCP call still running after two
+  minutes or run as an MCP task, a command started there or moved there while it ran), kept on
+  the canvas until their result arrives; a dev server started there isn't counted as time you
+  wait on
+- each subagent's context window as Claude Code gives it, not guessed from its model
 - why a permission asks (the rule, hook or setting, and whether only you can approve it), which
   calls were read-only, which were blocked before they ran (and which were refused without
   asking anyone, as `permissions.denyInsteadOfPrompting` does), and why a turn was refused

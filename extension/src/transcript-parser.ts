@@ -29,6 +29,7 @@ import { createLogger } from './logger'
 import { isModSession } from './mod-sessions'
 import { recordTranscriptUsage, parseTranscriptStep, modelStepPayload } from './transcript-usage'
 import { canIdleCompact, isCompactionDisabled } from './idle-compaction'
+import { shellBackground } from './background-calls'
 
 const log = createLogger('TranscriptParser')
 
@@ -99,6 +100,33 @@ export function parseTaskNotification(text: string): { toolUseId?: string; taskI
   const taskId = tag('task-id')
   if (!toolUseId && !taskId) return undefined
   return { ...(toolUseId ? { toolUseId } : {}), ...(taskId ? { taskId } : {}), status: tag('status'), summary: tag('summary') }
+}
+
+/** When a transcript entry was written, in ms, or undefined where it doesn't say */
+function entryTime(entry: Record<string, unknown>): number | undefined {
+  const at = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN
+  return Number.isNaN(at) ? undefined : at
+}
+
+/** An image or document you sent with a message */
+export interface MessageAttachment {
+  type: 'image' | 'document'
+  mediaType?: string
+}
+
+/** The images and documents a user message carries, or undefined where it has none. A tool's
+ *  screenshot is inside its tool_result block, not one of these */
+export function messageAttachments(content: unknown): MessageAttachment[] | undefined {
+  if (!Array.isArray(content)) return undefined
+  const found: MessageAttachment[] = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue
+    const { type, source } = block as { type?: unknown; source?: { media_type?: unknown } }
+    if (type !== 'image' && type !== 'document') continue
+    const mediaType = typeof source?.media_type === 'string' ? source.media_type : undefined
+    found.push({ type, ...(mediaType ? { mediaType } : {}) })
+  }
+  return found.length ? found : undefined
 }
 
 /** A user message's text: the string, or its first text block's */
@@ -196,9 +224,12 @@ export class TranscriptParser {
   /** Agent tool_use ID → the subagent it launched in the background, and the agent that did, until
    *  the task notification that it ended */
   private backgroundChildren = new Map<string, { child: string; parent: string }>()
-  /** MCP tool_use ID → the call that went on in the background, until the task notification that
-   *  brings its result */
-  private backgroundMcp = new Map<string, { agent: string; tool: string; taskId: string }>()
+  /** tool_use ID → an MCP call or a shell command that went on in the background, until the task
+   *  notification that brings its result, or its agent's return where it ends with it */
+  private backgroundCalls = new Map<string, { agent: string; tool: string; taskId: string; endsWithAgent?: boolean }>()
+  /** A synchronous subagent's name → when its parent got its report (ms): a command of its that
+   *  ends with it, read only after that from its own transcript, has ended already */
+  private returnedAt = new Map<string, number>()
 
   constructor(private delegate: TranscriptParserDelegate) {}
 
@@ -209,7 +240,7 @@ export class TranscriptParser {
       this.inlineSubagentState.delete(toolUseId)
       this.subagentChildNames.delete(toolUseId)
       this.backgroundChildren.delete(toolUseId)
-      this.backgroundMcp.delete(toolUseId)
+      this.backgroundCalls.delete(toolUseId)
     }
   }
 
@@ -277,10 +308,11 @@ export class TranscriptParser {
 
     const role = msg.role // 'assistant', 'user', 'human'
 
-    // A background subagent ended: its launch answered long ago, so this is its return
-    if (role === 'user' && isMainFile) {
+    // A background task ended: a subagent's (told the main conversation), or a call's that went on
+    // in the background (told the agent that made it)
+    if (role === 'user') {
       const notice = parseTaskNotification(userText(msg.content))
-      if (notice) this.handleTaskNotification(notice, sessionId)
+      if (notice) this.handleTaskNotification(notice, sessionId, isMainFile)
     }
 
     // Extract model from assistant messages (updates tokensMax on the frontend).
@@ -338,6 +370,8 @@ export class TranscriptParser {
 
     // Determine the emitted role from the JSONL entry role
     const emitRole = (role === 'user' || role === 'human') ? 'user' : 'assistant'
+    // What you attached to this message: images and documents, not a tool's screenshots
+    let attachments = emitRole === 'user' ? messageAttachments(msg.content) : undefined
 
     for (const block of msg.content) {
       if (block.type === 'tool_use') {
@@ -346,9 +380,11 @@ export class TranscriptParser {
         ctxSeen.add(toolBlock.id)
         this.handleToolUse(toolBlock, agentName, ctxPending, sessionId)
       } else if (block.type === 'tool_result') {
-        this.handleToolResult(block as ToolResultBlock, agentName, ctxPending, sessionId)
+        this.handleToolResult(block as ToolResultBlock, agentName, ctxPending, sessionId, parsed.toolUseResult, entryTime(parsed))
       } else if (block.type === 'text' && 'text' in block) {
-        this.handleTextBlock(block, emitRole, entry.uuid, agentName, seenMsgs, session, sessionId)
+        // The images and documents you sent go with the message's first text
+        const sent = this.handleTextBlock(block, emitRole, entry.uuid, agentName, seenMsgs, session, sessionId, attachments)
+        if (sent) attachments = undefined
       } else if (block.type === 'thinking' && 'thinking' in block) {
         this.handleThinkingBlock(block, entry.uuid, agentName, seenMsgs, session, sessionId)
       }
@@ -366,14 +402,15 @@ export class TranscriptParser {
     seenMsgs: Set<string> | undefined,
     session: WatchedSession | undefined,
     sessionId?: string,
-  ): void {
+    attachments?: MessageAttachment[],
+  ): boolean {
     const text = safeText(block)
-    if (!text) return
+    if (!text) return false
     // Skip system/IDE context injected into user turns
-    if (emitRole === 'user' && this.isSystemInjectedContent(text)) return
+    if (emitRole === 'user' && this.isSystemInjectedContent(text)) return false
 
     const hash = entryUuid ? `${emitRole}:${entryUuid}` : `${emitRole}:${text.slice(0, HASH_PREFIX_MAX)}`
-    if (seenMsgs?.has(hash)) return
+    if (seenMsgs?.has(hash)) return false
     seenMsgs?.add(hash)
 
     if (session) {
@@ -381,12 +418,16 @@ export class TranscriptParser {
       else { session.contextBreakdown.reasoning += estimateTokensFromText(text) }
     }
     // The agent-flow-bridge mod streams a reported session's answers as they are written
-    if (emitRole === 'assistant' && sessionId && isModSession(sessionId)) return
+    if (emitRole === 'assistant' && sessionId && isModSession(sessionId)) return false
     this.delegate.emit({
       time: this.delegate.elapsed(sessionId),
       type: 'message',
-      payload: { agent: agentName, role: emitRole, content: text.slice(0, MESSAGE_MAX) },
+      payload: {
+        agent: agentName, role: emitRole, content: text.slice(0, MESSAGE_MAX),
+        ...(attachments?.length ? { attachments } : {}),
+      },
     }, sessionId)
+    return true
   }
 
   /** Process a thinking block — dedup, track tokens, emit message event.
@@ -438,6 +479,7 @@ export class TranscriptParser {
       args,
       filePath,
       startTime: Date.now(),
+      ...(block.input.run_in_background === true ? { inBackground: true } : {}),
     })
 
     // The agent-flow-bridge mod reports this session's tool calls and subagents live: the
@@ -478,6 +520,11 @@ export class TranscriptParser {
     agentName: string,
     ctxPending: Map<string, PendingToolCall>,
     sessionId?: string,
+    /** The entry's `toolUseResult`: the tool's own result, where a shell's says it went on in the
+     *  background */
+    toolUseResult?: unknown,
+    /** When the entry was written (ms), where it says */
+    at?: number,
   ): void {
     const pending = ctxPending.get(block.tool_use_id)
     // Skip orphaned tool_results (their tool_use was deduped during catch-up)
@@ -520,11 +567,16 @@ export class TranscriptParser {
           type: 'agent_status',
           payload: { name: childName, status: 'running', background: true },
         }, sessionId)
-      } else if (!isReported) this.delegate.emit({
-        time: this.delegate.elapsed(sessionId),
-        type: 'subagent_return',
-        payload: { child: childName, parent: agentName, summary: result.slice(0, ARGS_MAX) },
-      }, sessionId)
+      } else {
+        // A synchronous subagent's commands in the background end with its final response
+        this.endCommandsOf(childName, sessionId)
+        if (at !== undefined) this.returnedAt.set(childName, at)
+        if (!isReported) this.delegate.emit({
+          time: this.delegate.elapsed(sessionId),
+          type: 'subagent_return',
+          payload: { child: childName, parent: agentName, summary: result.slice(0, ARGS_MAX) },
+        }, sessionId)
+      }
       if (!isReported && !this.backgroundChildren.has(block.tool_use_id)) this.delegate.emit({
         time: this.delegate.elapsed(sessionId),
         type: 'agent_complete',
@@ -532,9 +584,15 @@ export class TranscriptParser {
       }, sessionId)
     }
 
-    // An MCP call that returned before its result: it goes on in the background as a task
-    const taskId = mcpBackgroundTask(toolName, contentText(block.content))
-    if (taskId) this.backgroundMcp.set(block.tool_use_id, { agent: agentName, tool: toolName, taskId })
+    // An MCP call that returned before its result, or a shell command started in or moved to the
+    // background: it goes on there as a task
+    const shell = shellBackground(toolName, toolUseResult, pending.inBackground === true)
+    const taskId = mcpBackgroundTask(toolName, contentText(block.content)) ?? shell?.taskId
+    if (taskId) {
+      this.backgroundCalls.set(block.tool_use_id, {
+        agent: agentName, tool: toolName, taskId, ...(shell?.endsWithAgent ? { endsWithAgent: true } : {}),
+      })
+    }
 
     // Detect errors in tool output
     const isError = !taskId && detectError(result)
@@ -550,9 +608,17 @@ export class TranscriptParser {
         tokenCost,
         ...(discovery ? { discovery } : {}),
         ...(isError ? { isError, errorMessage } : {}),
-        ...(taskId ? { background: true, taskId } : {}),
+        ...(taskId ? { background: true, taskId, ...(shell ? { backgroundReason: shell.reason } : {}) } : {}),
       },
     }, sessionId)
+
+    // A command that ends with its subagent, read after the subagent's report (its transcript and
+    // its parent's are read apart): it ended with that report
+    const returned = this.returnedAt.get(agentName)
+    if (taskId && shell?.endsWithAgent && returned !== undefined && at !== undefined && at <= returned) {
+      this.backgroundCalls.delete(block.tool_use_id)
+      this.emitBackgroundEnd({ agent: agentName, tool: toolName, taskId }, 'killed', 'Ended with its agent', sessionId)
+    }
 
     // Emit updated context breakdown
     if (sessionId) {
@@ -612,26 +678,20 @@ export class TranscriptParser {
   /** A compaction as it is written: the context estimate starts over from the summary, which the
    *  next line brings. The bridge mod reports a session's own, as it starts and ends */
   /** A background subagent's end, from the task notification the main conversation got */
-  private handleTaskNotification(notice: { toolUseId?: string; taskId?: string; status?: string; summary?: string }, sessionId?: string): void {
-    // An MCP call's background task, by its call or else its task
-    const mcpId = notice.toolUseId && this.backgroundMcp.has(notice.toolUseId) ? notice.toolUseId
-      : [...this.backgroundMcp].find(([, c]) => c.taskId === notice.taskId)?.[0]
-    if (mcpId) {
-      const call = this.backgroundMcp.get(mcpId)!
-      this.backgroundMcp.delete(mcpId)
-      if (sessionId && isModSession(sessionId)) return // the mod reports its end
-      const status = notice.status || 'completed'
-      this.delegate.emit({
-        time: this.delegate.elapsed(sessionId),
-        type: 'tool_background_end',
-        payload: {
-          agent: call.agent, tool: call.tool, taskId: call.taskId, status,
-          result: (notice.summary || status).slice(0, RESULT_MAX), isError: status === 'failed',
-        },
-      }, sessionId)
+  private handleTaskNotification(
+    notice: { toolUseId?: string; taskId?: string; status?: string; summary?: string }, sessionId?: string, isMainFile = true,
+  ): void {
+    // A call's background task, by its call or else its task
+    const callId = notice.toolUseId && this.backgroundCalls.has(notice.toolUseId) ? notice.toolUseId
+      : [...this.backgroundCalls].find(([, c]) => c.taskId === notice.taskId)?.[0]
+    if (callId) {
+      const call = this.backgroundCalls.get(callId)!
+      this.backgroundCalls.delete(callId)
+      this.emitBackgroundEnd(call, notice.status || 'completed', notice.summary, sessionId)
       return
     }
-    if (!notice.toolUseId) return
+    // A background subagent's end is told the main conversation
+    if (!notice.toolUseId || !isMainFile) return
     const launched = this.backgroundChildren.get(notice.toolUseId)
     if (!launched) return
     this.backgroundChildren.delete(notice.toolUseId)
@@ -646,6 +706,29 @@ export class TranscriptParser {
       },
     }, sessionId)
     this.delegate.emit({ time, type: 'agent_complete', payload: { name: launched.child } }, sessionId)
+  }
+
+  /** A call that went on in the background has ended: its result, as the notification sums it up */
+  private emitBackgroundEnd(call: { agent: string; tool: string; taskId: string }, status: string, summary: string | undefined, sessionId?: string): void {
+    if (sessionId && isModSession(sessionId)) return // the mod reports its end
+    this.delegate.emit({
+      time: this.delegate.elapsed(sessionId),
+      type: 'tool_background_end',
+      payload: {
+        agent: call.agent, tool: call.tool, taskId: call.taskId, status,
+        result: (summary || status).slice(0, RESULT_MAX), isError: status === 'failed',
+      },
+    }, sessionId)
+  }
+
+  /** Ends the background commands of an agent that end with its final response: no notification
+   *  follows them */
+  private endCommandsOf(agent: string, sessionId?: string): void {
+    for (const [id, call] of this.backgroundCalls) {
+      if (call.agent !== agent || !call.endsWithAgent) continue
+      this.backgroundCalls.delete(id)
+      this.emitBackgroundEnd(call, 'killed', 'Ended with its agent', sessionId)
+    }
   }
 
   /** Tells the web, once, whether idle compaction can run in this session, and auto-compaction where
@@ -722,7 +805,10 @@ export class TranscriptParser {
                 const args = summarizeInput(toolBlock.name, toolBlock.input)
                 const rawPath = toolBlock.input.file_path || toolBlock.input.path
                 const filePath = typeof rawPath === 'string' ? rawPath : undefined
-                session.pendingToolCalls.set(toolBlock.id, { name: toolBlock.name, args, filePath, startTime: Date.now() })
+                session.pendingToolCalls.set(toolBlock.id, {
+                  name: toolBlock.name, args, filePath, startTime: Date.now(),
+                  ...(toolBlock.input?.run_in_background === true ? { inBackground: true } : {}),
+                })
               } else if (block.type === 'tool_result') {
                 const resultBlock = block as ToolResultBlock
                 // Clear matched pending tool call
