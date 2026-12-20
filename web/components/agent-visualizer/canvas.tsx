@@ -5,6 +5,7 @@ import { getStateColor } from '@/lib/colors'
 import { ANIM_SPEED, FRAME_RATE, PERF_OVERLAY, PERF_OVERLAY_ENABLED } from '@/lib/canvas-constants'
 import { frameLimiter } from '@/lib/frame-limiter'
 import { activityTracker } from '@/lib/activity'
+import { benchProbe } from '@/lib/bench-probe'
 import { BloomRenderer, canvasFilterBlurs } from './bloom-renderer'
 import { GlBloom } from './gl-bloom'
 import { Painter } from './gl/painter'
@@ -267,6 +268,7 @@ export function AgentCanvas({
     const gpu = glRef.current
     const gl = gpu && (gpu.always || active || paceRef.current >= restPace * 1.05) ? gpu : null
     const ctx = gl ? (gl.ctx as unknown as CanvasRenderingContext2D) : ctx2d
+    const drawStart = benchProbe ? performance.now() : 0
 
     try {
       // Sync simulation data from ref — always fresh, independent of React renders
@@ -445,6 +447,7 @@ export function AgentCanvas({
         glCanvasRef.current!.style.visibility = 'hidden'
         onGpuRef.current = false
       }
+      benchProbe?.record(performance.now() - drawStart, !!gl)
 
     } catch (err) {
       // Log at most once every 5s to avoid flooding the console

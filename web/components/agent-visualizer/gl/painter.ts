@@ -12,6 +12,7 @@
  * Coordinates are CSS pixels, as the 2D scene's; the shader scales them to the device's.
  */
 import { VERTEX as FULLSCREEN, blurShader } from '../gl-bloom'
+import { benchProbe } from '@/lib/bench-probe'
 
 const VERTEX = `#version 300 es
 uniform vec2 res;
@@ -21,10 +22,12 @@ in vec4 shape;
 out vec4 vColor;
 out vec3 vShape;
 flat out int vMode;
+flat out float vEdge;
 void main() {
   vColor = color;
   vShape = shape.xyz;
   vMode = int(shape.w + 0.5);
+  vEdge = (fract(shape.w + 0.5) - 0.5) / 0.4;
   vec2 c = pos / res * 2.0 - 1.0;
   gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
 }`
@@ -34,14 +37,19 @@ void main() {
  * distance across and shape.y its half width; 2 a disc, shape.xy the offset from its center and
  * shape.z its radius; 3 a glow, fading from its center to its radius; 4 text, shape.xy into the atlas,
  * tinted; 5 the view's backdrop; 6 a soft line, fading from its middle to its edges (a shadow);
- * 7 an image from the atlas, in its own colors.
+ * 7 an image from the atlas, in its own colors; 9 a radial gradient from the ramp (radial); 10 and 11
+ * a rounded rectangle's fill and outline (roundRectFill, roundRectStroke).
  * Distances are CSS pixels: `dpr` turns an edge into one device pixel of antialiasing.
  */
 const FRAGMENT = `#version 300 es
 precision highp float;
 uniform float dpr;
 uniform sampler2D atlas;
+/** The frame: x, y, z unused; w the device's dpr (the fringes' reach, which the bloom's own dpr doesn't change) */
+uniform vec4 frame;
+uniform sampler2D ramp;
 in vec4 vColor;
+flat in float vEdge;
 in vec3 vShape;
 flat in int vMode;
 out vec4 outColor;
@@ -53,6 +61,39 @@ void main() {
   else if (vMode == 4) cover = texture(atlas, vShape.xy).a;
   else if (vMode == 6) cover = clamp(1.0 - abs(vShape.x) / vShape.y, 0.0, 1.0);
   else if (vMode == 7) { outColor = texture(atlas, vShape.xy) * vColor.a; return; }
+  else if (vMode == 9) {
+    // A radial gradient: its row of the ramp, read at the distance from r0 to r1 (vEdge: its last
+    // stop's offset, where it ends). Its strength in vColor: rgb as drawn, alpha 0 when it adds
+    float len = length(vShape.xy), k = fract(vShape.z) * 2.0;
+    float t = clamp((len - k) / max(1.0 - k, 1e-6), 0.0, 1.0);
+    if (len - k > vEdge * (1.0 - k) + 1e-5) { outColor = vec4(0.0); return; }
+    vec4 c = texture(ramp, vec2((t * 255.0 + 0.5) / 256.0, (floor(vShape.z) + 0.5) / 256.0));
+    outColor = vec4(c.rgb * vColor.r, c.a * vColor.a);
+    return;
+  }
+  else if (vMode == 10 || vMode == 11) {
+    // A rounded rectangle's quarter, in its corner's own units: q from the corner's center, the
+    // corner toward +x, +y, r its radius. The shape is the path's polygon, not a circle: each corner
+    // six chords of 15 degrees, as roundRect flattens it, and the distance from it mitred, as the fill's
+    // fringe and the stroke's strip were
+    vec2 q = vShape.xy;
+    float r = vShape.z;
+    float d = max(q.x, q.y) - r;
+    if (q.x > 0.0 && q.y > 0.0) {
+      // The chords' lines, normals at 7.5, 22.5 ... 82.5 degrees: the farthest is the chord facing q
+      float m = max(max(dot(q, vec2(0.9914448613738104, 0.1305261922200516)), dot(q, vec2(0.9238795325112867, 0.3826834323650898))),
+                    max(dot(q, vec2(0.7933533402912352, 0.6087614290087207)), dot(q, vec2(0.6087614290087207, 0.7933533402912352))));
+      m = max(m, max(dot(q, vec2(0.3826834323650898, 0.9238795325112867)), dot(q, vec2(0.1305261922200516, 0.9914448613738104))));
+      d = max(d, m - r * 0.9914448613738104);
+    }
+    // The fringe's and the strip's reach were a device pixel at the frame's own dpr (frame.w)
+    float px = 1.0 / frame.w;
+    if (vMode == 10) cover = d < 0.0 ? 1.0 : d < px ? clamp(0.5 - d * dpr, 0.0, 1.0) : 0.0;
+    else {
+      float hw = (r + 1.0) * vEdge / (1.0 - vEdge);
+      cover = abs(d) > hw + px ? 0.0 : clamp((hw - abs(d)) * dpr + 0.5, 0.0, 1.0);
+    }
+  }
   else if (vMode == 5) {
     // The view's backdrop, as its CSS draws it: an ellipse, shape.xy across it, 1 at its edge
     float t = length(vShape.xy);
@@ -64,9 +105,12 @@ void main() {
   outColor = vColor * cover;
 }`
 
+/** A vector's length: Math.hypot's, without its cost (it guards against overflow these never reach) */
+const len2 = (x: number, y: number) => Math.sqrt(x * x + y * y)
+
 /** Floats a vertex: x, y; r, g, b, a premultiplied; shape x, y, z, mode */
 const STRIDE = 10
-const FLAT = 0, LINE = 1, DISC = 2, GLOW = 3, TEXT = 4, BACKDROP = 5, SOFT = 6, IMAGE = 7
+const FLAT = 0, LINE = 1, DISC = 2, GLOW = 3, TEXT = 4, BACKDROP = 5, SOFT = 6, IMAGE = 7, RADIAL = 9, RRFILL = 10, RRSTROKE = 11
 
 export type RGBA = readonly [number, number, number, number]
 const parsed = new Map<string, RGBA>()
@@ -102,6 +146,27 @@ function parseColor(color: string): RGBA {
 }
 
 const ATLAS_W = 2048, ATLAS_H = 2048
+/** A hexagon's corners, pointed at the top, as drawHexGrid places them; and the miter at each */
+const HEX_COS = Array.from({ length: 6 }, (_, i) => Math.cos((Math.PI / 3) * i - Math.PI / 2))
+const HEX_SIN = Array.from({ length: 6 }, (_, i) => Math.sin((Math.PI / 3) * i - Math.PI / 2))
+const HEX_MITER = 1 / Math.cos(Math.PI / 6)
+/** The ramp texture: a row for each radial gradient's stops, 256 steps from r0 to r1 */
+const RAMP_W = 256, RAMP_H = 256
+
+/** A gradient's row of the ramp, RAMP_W steps from offset 0 to 1: premultiplied, each stop's alpha over the strongest's */
+export function rampRow(stops: ReadonlyArray<readonly [number, string, number]>, peak: number): Float32Array {
+  const out = new Float32Array(RAMP_W * 4)
+  const cols = stops.map(([o, c, a]) => { const [r, g, b, ca] = rgba(c); const al = (ca * a) / peak; return [o, r * al, g * al, b * al, al] as const })
+  for (let i = 0; i < RAMP_W; i++) {
+    const t = i / (RAMP_W - 1)
+    let j = 0
+    while (j < cols.length - 1 && t > cols[j + 1][0]) j++
+    const c0 = cols[j], c1 = cols[Math.min(j + 1, cols.length - 1)]
+    const u = t <= c0[0] ? 0 : c1[0] > c0[0] ? Math.min(1, (t - c0[0]) / (c1[0] - c0[0])) : 1
+    for (let ch = 1; ch <= 4; ch++) out[i * 4 + ch - 1] = c0[ch] + (c1[ch] - c0[ch]) * u
+  }
+  return out
+}
 
 /** A picture in the atlas: where it is, its size in the units it was drawn in, and the point it's placed by */
 export interface Sprite { u0: number; v0: number; u1: number; v1: number; w: number; h: number; ax: number; ay: number }
@@ -117,9 +182,17 @@ export class Painter {
   private gl: WebGL2RenderingContext | null = null
   private program: WebGLProgram | null = null
   private atlasTex: WebGLTexture | null = null
+  private rampTex: WebGLTexture | null = null
+  /** Each gradient's row of the ramp, by its stops; rows still to be sent up; the next free row */
+  private rampRows = new Map<string, number>()
+  private rampPending: Array<{ row: number; data: Float32Array }> = []
+  private rampNext = 0
   private vao: WebGLVertexArrayObject | null = null
   private uRes: WebGLUniformLocation | null = null
   private uDpr: WebGLUniformLocation | null = null
+  private uFrame: WebGLUniformLocation | null = null
+  /** The frame's uniform: its dpr in w */
+  private frameU = [0, 0, 0, 1]
   /**
    * The frame's geometry goes up into one of three buffer pairs in turn, written in place and grown
    * only when it must be: a buffer allocated anew each frame cost Safari a GPU copy pass of its own
@@ -149,6 +222,8 @@ export class Painter {
   private scratch = document.createElement('canvas')
   private scratchCtx = this.scratch.getContext('2d')!
   private atlasDpr = 0
+  /** Under ?bench: the keys of this frame's new pictures */
+  private newKeys: string[] = []
   /**
    * Pictures placed in the atlas this frame, still to be drawn into it: drawn as the frame ends,
    * each shelf's together on the scratch canvas and sent up in one upload. An upload each was most
@@ -167,6 +242,23 @@ export class Painter {
     canvas.addEventListener('webglcontextrestored', this.onRestored)
     this.init()
     if (!this.gl) this.dispose()
+    // Counting is costly: only when asked for (?bench=verts)
+    if (benchProbe && new URLSearchParams(window.location.search).get('bench') === 'verts') this.countVertices()
+  }
+
+  /** Under ?bench: which shapes the frame's vertices come from */
+  private countVertices() {
+    const counts = new Map<string, number>()
+    ;(window as unknown as { __afVerts: () => object }).__afVerts = () => Object.fromEntries([...counts].toSorted((a, b) => b[1] - a[1]))
+    const self = this as unknown as Record<string, (...a: unknown[]) => unknown>
+    for (const name of ['disc', 'glow', 'radial', 'polygon', 'stroke', 'image', 'backdrop', 'hexOutlines', 'roundRectFill', 'roundRectStroke']) {
+      const f = self[name].bind(this)
+      self[name] = (...a: unknown[]) => {
+        const before = this.nv; const r = f(...a)
+        const key = name === 'polygon' ? `polygon:${a[1]}${a[8] ? ':known' : ''}${a[6] ? ':colors' : ''}` : name === 'stroke' ? `stroke:${this.px.length}` : name
+        counts.set(key, (counts.get(key) ?? 0) + this.nv - before); return r
+      }
+    }
   }
 
   private onLost = (e: Event) => { e.preventDefault(); this.gl = null }
@@ -195,6 +287,7 @@ export class Painter {
     this.program = p
     this.uRes = gl.getUniformLocation(p, 'res')
     this.uDpr = gl.getUniformLocation(p, 'dpr')
+    this.uFrame = gl.getUniformLocation(p, 'frame')
 
     this.vao = gl.createVertexArray()
     gl.bindVertexArray(this.vao)
@@ -212,8 +305,21 @@ export class Painter {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
 
+    // Half floats: a faint glow's colors, premultiplied, keep their precision
+    this.rampTex = gl.createTexture()
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, this.rampTex)
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, RAMP_W, RAMP_H)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.activeTexture(gl.TEXTURE0)
+    this.rampRows.clear(); this.rampPending = []; this.rampNext = 0
+
     gl.useProgram(p)
     gl.uniform1i(gl.getUniformLocation(p, 'atlas'), 0)
+    gl.uniform1i(gl.getUniformLocation(p, 'ramp'), 1)
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
     gl.disable(gl.DEPTH_TEST)
@@ -260,6 +366,18 @@ export class Painter {
     }
   }
 
+  /** This frame's new gradients, sent up: a row each */
+  private uploadRamp(gl: WebGL2RenderingContext) {
+    if (this.rampPending.length === 0) return
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, this.rampTex)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+    for (const { row, data } of this.rampPending) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, RAMP_W, 1, gl.RGBA, gl.FLOAT, data)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+    gl.activeTexture(gl.TEXTURE0)
+    this.rampPending = []
+  }
+
   dispose() {
     this.canvas.removeEventListener('webglcontextlost', this.onLost)
     this.canvas.removeEventListener('webglcontextrestored', this.onRestored)
@@ -277,8 +395,11 @@ export class Painter {
       // Labels that change (counting down) fill the atlas over time: start it again
       this.clearAtlas(); this.atlasDpr = dpr
     }
+    // Gradients that change (a color fading) fill the ramp over time: start it again between frames
+    if (this.rampNext > RAMP_H * 0.85) { this.rampRows.clear(); this.rampNext = 0 }
     this.nv = 0; this.ni = 0
     this.resW = width; this.resH = height
+    this.frameU[3] = dpr
   }
 
   /**
@@ -288,6 +409,7 @@ export class Painter {
   end(bloom = 0) {
     const gl = this.gl
     if (!gl) return
+    if (benchProbe) { benchProbe.geometry(this.nv, this.ni, this.newKeys); this.newKeys = [] }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.bindVertexArray(this.vao)
     gl.viewport(0, 0, this.canvas.width, this.canvas.height)
@@ -299,8 +421,10 @@ export class Painter {
     gl.useProgram(this.program)
     gl.uniform2f(this.uRes, this.resW, this.resH)
     gl.uniform1f(this.uDpr, this.dpr)
+    gl.uniform4fv(this.uFrame, this.frameU)
     gl.activeTexture(gl.TEXTURE0)
     this.uploadAtlas(gl)
+    this.uploadRamp(gl)
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
     const r = this.ring[this.ringAt = (this.ringAt + 1) % this.ring.length]
     gl.bindBuffer(gl.ARRAY_BUFFER, r.vbo)
@@ -472,7 +596,80 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
     this.quad(i, i + 1, i + 2, i + 3)
   }
 
+  /**
+   * Closed outlines of regular hexagons, pointed at the top, as stroke() strokes the path drawHexGrid
+   * makes for each: the same strip, mitred, its corners' offsets known ahead (each corner's normal
+   * points out from the middle, the miter 1 / cos 30°), so no path is built. `centers` x, y pairs and
+   * each one's alpha, in the canvas's pixels; `radius` and `width` too
+   */
+  hexOutlines(centers: ArrayLike<number>, alphas: ArrayLike<number>, count: number, radius: number, width: number, color: string) {
+    const [r, g, b, ca] = rgba(color)
+    let hw = width / 2, dim = 1
+    const min = 0.5 / this.dpr
+    if (hw < min) { dim = hw / min; hw = min }
+    const e = hw + 1 / this.dpr, out = e * HEX_MITER
+    this.reserve(count * 14, count * 36)
+    for (let h = 0; h < count; h++) {
+      const a = ca * alphas[h] * dim
+      if (a <= 0.001) continue
+      const cx = centers[2 * h], cy = centers[2 * h + 1]
+      let base = -1
+      for (let k = 0; k <= 6; k++) {
+        const c = HEX_COS[k % 6], s = HEX_SIN[k % 6]
+        const px = cx + radius * c, py = cy + radius * s
+        const i = this.v(px + c * out, py + s * out, r, g, b, a, false, e, hw, 0, LINE)
+        this.v(px - c * out, py - s * out, r, g, b, a, false, -e, hw, 0, LINE)
+        if (base >= 0) this.quad(base, i, i + 1, base + 1)
+        base = i
+      }
+    }
+  }
+
   // ── Shapes ────────────────────────────────────────────────────────────────────
+
+  /**
+   * A rounded rectangle filled as polygon() fills the path roundRect makes: its
+   * corners six chords each, its edge's fringe a device pixel wide. Four quads, one a quarter, each
+   * in its corner's units, and the shader finds the edge
+   */
+  roundRectFill(x: number, y: number, w: number, h: number, r: number, color: string, alpha: number) {
+    const [cr, cg, cb, ca] = rgba(color)
+    const a = ca * alpha
+    if (a <= 0.001 || w <= 0 || h <= 0) return
+    this.quarters(x, y, w, h, r, 1 / this.dpr, cr, cg, cb, a, RRFILL)
+  }
+
+  /**
+   * Its outline, as stroke() strokes that closed path: `width` wide, mitred, and thinner than a device
+   * pixel drawn a pixel wide and dimmed
+   */
+  roundRectStroke(x: number, y: number, w: number, h: number, r: number, width: number, color: string, alpha: number) {
+    const [cr, cg, cb, ca] = rgba(color)
+    let a = ca * alpha, hw = width / 2
+    const min = 0.5 / this.dpr
+    if (hw < min) { a *= hw / min; hw = min }
+    if (a <= 0.001 || w <= 0 || h <= 0) return
+    // The half width rides in the mode's fraction, as hw / (r + 1 + hw)
+    this.quarters(x, y, w, h, r, hw + 1 / this.dpr, cr, cg, cb, a, RRSTROKE + 0.4 * (hw / (r + 1 + hw)))
+  }
+
+  private quarters(x: number, y: number, w: number, h: number, r: number, reach: number, cr: number, cg: number, cb: number, a: number, mode: number) {
+    const cx = x + w / 2, cy = y + h / 2
+    // The corner centers' offsets from the middle, and how far past the middle each quarter's corner reaches
+    const ox = w / 2 - r, oy = h / 2 - r
+    this.reserve(16, 24)
+    for (let s = 0; s < 4; s++) {
+      const sx = s & 1 ? 1 : -1, sy = s & 2 ? 1 : -1
+      // Its corners: the middle, and out past the edge; q measured from the corner's center, mirrored
+      const x0 = cx, x1 = cx + sx * (w / 2 + reach), y0 = cy, y1 = cy + sy * (h / 2 + reach)
+      const q0x = -ox, q1x = r + reach, q0y = -oy, q1y = r + reach
+      const i = this.v(x0, y0, cr, cg, cb, a, false, q0x, q0y, r, mode)
+      this.v(x1, y0, cr, cg, cb, a, false, q1x, q0y, r, mode)
+      this.v(x1, y1, cr, cg, cb, a, false, q1x, q1y, r, mode)
+      this.v(x0, y1, cr, cg, cb, a, false, q0x, q1y, r, mode)
+      this.quad(i, i + 1, i + 2, i + 3)
+    }
+  }
 
   /** A filled circle, antialiased. A circle smaller than a device pixel dims as its area does */
   disc(x: number, y: number, radius: number, color: string, alpha: number, add: boolean) {
@@ -505,9 +702,50 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
 
   /**
    * A radial gradient from r0 to r1, as canvas draws one filled to r1: stops at offsets 0 to 1, and
-   * inside r0 the first stop's color. Concentric bands of triangles, colored at their edges
+   * inside r0 the first stop's color. Drawn by the shader on one quad: the stops' colors are a row of
+   * the ramp texture, premultiplied, read by the distance from the center, as the bands of triangles
+   * it replaces were colored (linear between stops, in premultiplied color). Stops that only differ in
+   * strength (a glow breathing) share a row: the strongest is the quad's alpha
    */
   radial(cx: number, cy: number, r0: number, r1: number, stops: ReadonlyArray<readonly [number, string, number]>, add: boolean, segments = 72) {
+    if (!(r1 > 0) || stops.length === 0) return
+    let peak = 0
+    for (const [, c, a] of stops) peak = Math.max(peak, rgba(c)[3] * a)
+    if (peak <= 0.001) return
+    // By color and relative strength: a color string written with this frame's alpha in it is the same row
+    let key = ''
+    for (const [o, c, a] of stops) {
+      const [r, g, b, ca] = rgba(c)
+      key += `${o}|${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)}|${Math.round((ca * a / peak) * 1e4)};`
+    }
+    let row = this.rampRows.get(key)
+    if (row === undefined) {
+      // The ramp is full this frame: as bands of triangles, as before
+      if (this.rampNext >= RAMP_H) { this.radialMesh(cx, cy, r0, r1, stops, add, segments); return }
+      row = this.rampNext++
+      this.rampRows.set(key, row)
+      this.rampPending.push({ row, data: rampRow(stops, peak) })
+      if (benchProbe) this.newKeys.push(`ramp|${key}`)
+    }
+    const k = Math.min(0.999, Math.max(0, r0 / r1))
+    // The stops end at the last one's offset, as the bands did: nothing drawn past it
+    const last = Math.min(1, stops[stops.length - 1][0])
+    const reach = r0 + (r1 - r0) * last
+    if (!(reach > 0)) return
+    // shape: the offset from the center in units of r1; z the row, and r0 / r1 in its fraction;
+    // the outer edge, the last stop's offset, rides in the mode's fraction
+    const z = row + k / 2, w = RADIAL + last * 0.4
+    this.reserve(4, 6)
+    const e = reach / r1
+    const i = this.v(cx - reach, cy - reach, 1, 1, 1, peak, add, -e, -e, z, w)
+    this.v(cx + reach, cy - reach, 1, 1, 1, peak, add, e, -e, z, w)
+    this.v(cx + reach, cy + reach, 1, 1, 1, peak, add, e, e, z, w)
+    this.v(cx - reach, cy + reach, 1, 1, 1, peak, add, -e, e, z, w)
+    this.quad(i, i + 1, i + 2, i + 3)
+  }
+
+  /** A radial gradient as concentric bands of triangles, colored at their edges: when the ramp is full */
+  private radialMesh(cx: number, cy: number, r0: number, r1: number, stops: ReadonlyArray<readonly [number, string, number]>, add: boolean, segments = 72) {
     const cols = stops.map(([, c, a]) => { const [r, g, b, ca] = rgba(c); return [r, g, b, ca * a] as const })
     const radii = stops.map(([o]) => r0 + (r1 - r0) * o)
     this.reserve((segments + 1) * (stops.length + 1), segments * 6 * stops.length)
@@ -551,12 +789,13 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
    * (`colors`, r, g, b, a for each, linear between them). Its edge antialiased by a fringe a device
    * pixel wide outside it, so a translucent fill isn't doubled along its edge
    */
-  polygon(xy: ArrayLike<number>, n: number, r: number, g: number, b: number, a: number, colors: ArrayLike<number> | null, add: boolean) {
+  polygon(xy: ArrayLike<number>, n: number, r: number, g: number, b: number, a: number, colors: ArrayLike<number> | null, add: boolean, known?: ArrayLike<number>) {
     if (n < 3 || (!colors && a <= 0.001)) return
     let area = 0
     for (let i = 0, j = n - 1; i < n; j = i++) area += xy[2 * j] * xy[2 * i + 1] - xy[2 * i] * xy[2 * j + 1]
     if (Math.abs(area) < 1e-6) return
-    const tris = triangulate(xy, n, area > 0)
+    // Its triangles, when the caller knows them (a strip), or found by clipping its ears
+    const tris = known ?? triangulate(xy, n, area > 0)
     this.reserve(n * 3, tris.length + n * 6)
     const first = this.nv
     for (let k = 0; k < n; k++) {
@@ -571,10 +810,10 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
       const p = (k + n - 1) % n, q = (k + 1) % n
       let ex0 = xy[2 * k] - xy[2 * p], ey0 = xy[2 * k + 1] - xy[2 * p + 1]
       let ex1 = xy[2 * q] - xy[2 * k], ey1 = xy[2 * q + 1] - xy[2 * k + 1]
-      const l0 = Math.hypot(ex0, ey0) || 1, l1 = Math.hypot(ex1, ey1) || 1
+      const l0 = len2(ex0, ey0) || 1, l1 = len2(ex1, ey1) || 1
       ex0 /= l0; ey0 /= l0; ex1 /= l1; ey1 /= l1
       let nx = (ey0 + ey1) * sign, ny = -(ex0 + ex1) * sign
-      const nl = Math.hypot(nx, ny)
+      const nl = len2(nx, ny)
       if (nl < 1e-6) { nx = ey1 * sign; ny = -ex1 * sign } else { nx /= nl; ny /= nl }
       const miter = Math.min(2, 1 / Math.max(0.5, nx * ey1 * sign - ny * ex1 * sign))
       const cr = colors ? colors[4 * k] : r, cg = colors ? colors[4 * k + 1] : g, cb = colors ? colors[4 * k + 2] : b, cc = colors ? colors[4 * k + 3] : a
@@ -622,21 +861,21 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
       let dx0: number, dy0: number, dx1: number, dy1: number
       if (k < n - 1) {
         dx1 = px[k + 1] - px[k]; dy1 = py[k + 1] - py[k]
-        const l = Math.hypot(dx1, dy1)
+        const l = len2(dx1, dy1)
         if (l > 1e-6) { dx1 /= l; dy1 /= l } else { dx1 = dxPrev; dy1 = dyPrev }
       } else if (closed) {
         dx1 = px[1] - px[0]; dy1 = py[1] - py[0]
-        const l = Math.hypot(dx1, dy1) || 1; dx1 /= l; dy1 /= l
+        const l = len2(dx1, dy1) || 1; dx1 /= l; dy1 /= l
       } else { dx1 = dxPrev; dy1 = dyPrev }
       if (k > 0) { dx0 = dxPrev; dy0 = dyPrev } else if (closed) {
         dx0 = px[n - 1] - px[n - 2]; dy0 = py[n - 1] - py[n - 2]
-        const l = Math.hypot(dx0, dy0) || 1; dx0 /= l; dy0 /= l
+        const l = len2(dx0, dy0) || 1; dx0 /= l; dy0 /= l
       } else { dx0 = dx1; dy0 = dy1 }
       if (dx1 === 0 && dy1 === 0) { dx1 = dx0; dy1 = dy0 }
       if (dx0 === 0 && dy0 === 0) { dx0 = dx1; dy0 = dy1 }
       // The miter: along the mean normal, longer as the join turns, up to twice the width
       let nx = -(dy0 + dy1), ny = dx0 + dx1
-      const nl = Math.hypot(nx, ny)
+      const nl = len2(nx, ny)
       if (nl < 1e-6) { nx = -dy1; ny = dx1 } else { nx /= nl; ny /= nl }
       const cos = nx * -dy1 + ny * dx1
       const miter = Math.min(2, 1 / Math.max(0.5, cos))
@@ -678,6 +917,7 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
     if (this.shelfY + dh > ATLAS_H) return undefined
     // Drawn into its place as the frame ends, with this frame's other new pictures (uploadAtlas)
     this.pending.push({ x: this.shelfX, y: this.shelfY, w: dw, h: dh, res, draw })
+    if (benchProbe) this.newKeys.push(key)
     const sp: Sprite = {
       u0: this.shelfX / ATLAS_W, v0: this.shelfY / ATLAS_H, u1: (this.shelfX + dw) / ATLAS_W, v1: (this.shelfY + dh) / ATLAS_H,
       w: dw / res, h: dh / res, ax, ay,
@@ -770,6 +1010,26 @@ void main() { color = vec4(texture(src, uv).rgb * k, 0.0); }`)
   text(str: string, x: number, y: number, size: number, bold: boolean, align: 'left' | 'center', color: string, alpha = 1) {
     this.fillText(str, x, y, `${bold ? 'bold ' : ''}${size}px monospace`, align, 'alphabetic', color, alpha)
   }
+}
+
+const strips = new Map<number, Uint16Array>()
+/**
+ * The triangles of a strip: a polygon of n points, its first half one side and its second half the
+ * other walked back (a tapered beam's outline). Between the sides, a quad each step: the same cover as
+ * clipping its ears, without the search, which was most of a beam's cost
+ */
+export function stripTriangles(n: number): Uint16Array {
+  let t = strips.get(n)
+  if (!t) {
+    const m = n >> 1
+    t = new Uint16Array((m - 1) * 6)
+    for (let i = 0, o = 0; i < m - 1; i++, o += 6) {
+      t[o] = i; t[o + 1] = i + 1; t[o + 2] = n - 2 - i
+      t[o + 3] = i; t[o + 4] = n - 2 - i; t[o + 5] = n - 1 - i
+    }
+    strips.set(n, t)
+  }
+  return t
 }
 
 /**
