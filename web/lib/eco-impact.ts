@@ -76,7 +76,8 @@ const DEFAULT_ZONE = data.provider.location
 const lo = (v: ValueOrRange) => (typeof v === 'number' ? v : v.min)
 const hi = (v: ValueOrRange) => (typeof v === 'number' ? v : v.max)
 
-/** The EcoLogits entry for a model ID: `claude-opus-5-5`, `claude-opus-5-5[1m]`, `claude-haiku-4-5`, … */
+/** The EcoLogits entry for a model ID: `claude-opus-5-5`, `claude-opus-5-5[1m]`, `claude-haiku-4-5`, …
+ *  A version EcoLogits doesn't list yet takes the newest one before it: Opus 5.6 is figured as 5.5 */
 export function findModel(modelId: string | undefined): ModelEntry | undefined {
   if (!modelId) return undefined
   const id = canonicalModelId(modelId).replace(/\[.*\]$/, '')
@@ -85,6 +86,20 @@ export function findModel(modelId: string | undefined): ModelEntry | undefined {
   let best: ModelEntry | undefined
   for (const m of MODELS) {
     if (name.includes(m.name) && (!best || m.name.length > best.name.length)) best = m
+  }
+  // Matched on its major version alone, with a minor one after it (`-6`, not a date's digits)
+  const minor = best && /^-(\d{1,2})(?!\d)/.exec(name.slice(name.indexOf(best.name) + best.name.length))
+  return minor ? newestBefore(best!, Number(minor[1])) : best
+}
+
+/** The newest listed minor version of `major` (`claude-opus-5`) up to `minor`, else `major` itself */
+function newestBefore(major: ModelEntry, minor: number): ModelEntry {
+  let best = major
+  let bestMinor = 0
+  for (const m of MODELS) {
+    if (!m.name.startsWith(`${major.name}-`)) continue
+    const listed = Number(m.name.slice(major.name.length + 1))
+    if (listed <= minor && listed > bestMinor) { best = m; bestMinor = listed }
   }
   return best
 }

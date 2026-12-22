@@ -182,8 +182,10 @@ runs it with one `REPL` call, and the script calls the tools.
   calls fly out of its card without moving its agent, and the time horizon counts it as a tool at
   work between turns, its calls starting no turn. A script a person stopped is an interrupt, one
   stopped by a No a refusal.
-- **Without the mod** a script is one `REPL` call: what the transcript records of the calls inside
-  it hasn't been read yet.
+- **In the transcript** each of a script's calls is a pair of `isVirtual` entries, all written when
+  the script settles: they name no script, and the assistant one has the model `<synthetic>` and no
+  usage. Without the mod they are drawn as the agent's own calls. They count as no request and
+  change no agent's model. An API error Claude Code writes is `<synthetic>` too.
 
 ### Skill shell commands
 
@@ -230,7 +232,8 @@ never ends one of the model's shell calls.
 - **Subagent names** without the mod: from the Agent call's description, or the transcript's
   `.meta.json` sidecar.
 - **The footprint**: EcoLogits' estimates (`web/lib/data/ecologits.json`, refreshed by
-  `scripts/update-ecologits-data.ts`) at the grid of the region the requests ran in.
+  `scripts/update-ecologits-data.ts`) at the grid of the region the requests ran in. A version
+  EcoLogits doesn't list yet is figured as the newest one before it (Opus 5.6 as 5.5).
 
 ### Credentials
 

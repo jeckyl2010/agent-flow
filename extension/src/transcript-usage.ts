@@ -16,6 +16,15 @@ export interface TranscriptStep {
   effort?: string
 }
 
+/** The model Claude Code names on an entry it wrote itself: an API error, or a call a Code Mode
+ *  script made. No request was made for it, and no model answered */
+const SYNTHETIC_MODEL = '<synthetic>'
+
+/** The model that wrote an assistant entry; undefined for an entry Claude Code wrote itself */
+export function answeringModel(model: unknown): string | undefined {
+  return typeof model === 'string' && model && model !== SYNTHETIC_MODEL ? model : undefined
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object'
 }
@@ -94,7 +103,7 @@ export function toModelUsage(u: object): ModelUsage {
 export function parseTranscriptStep(parsed: unknown): { id: string; step: TranscriptStep } | undefined {
   if (!isRecord(parsed) || parsed.type !== 'assistant' || !isRecord(parsed.message)) return undefined
   const msg = parsed.message
-  if (typeof msg.id !== 'string' || !isRecord(msg.usage)) return undefined
+  if (typeof msg.id !== 'string' || !isRecord(msg.usage) || msg.model === SYNTHETIC_MODEL) return undefined
   return {
     id: msg.id,
     step: {

@@ -75,6 +75,10 @@ test('model IDs find the most specific entry', () => {
   assert.equal(findModel('claude-opus-5-5')?.name, 'claude-opus-5-5')
   assert.equal(findModel('claude-opus-5-5[1m]')?.name, 'claude-opus-5-5')
   assert.equal(findModel('claude-opus-5')?.name, 'claude-opus-5')
+  assert.equal(findModel('claude-opus-5-20260401')?.name, 'claude-opus-5') // a date, not a version
+  // Not listed yet: the newest version before it, not 5.0
+  assert.equal(findModel('claude-opus-5-9')?.name, 'claude-opus-5-5')
+  assert.equal(findModel('claude-sonnet-5-9[1m]')?.name, 'claude-sonnet-5-5')
   assert.equal(findModel('claude-fable-5-2')?.name, 'claude-fable-5-2')
   assert.equal(findModel('claude-haiku-5-5')?.name, 'claude-haiku-5-5')
   assert.equal(findModel('claude-opus-5.5')?.name, 'claude-opus-5-5') // a gateway's dotted spelling

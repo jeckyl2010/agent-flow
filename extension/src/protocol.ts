@@ -210,8 +210,7 @@ export interface ModelUsage {
   /** The part of cache_creation_input_tokens written with the 1-hour TTL, which costs more than
    *  the default 5 minutes; absent when the source doesn't break writes down by TTL */
   cache_creation_1h_input_tokens?: number
-  /** `fast` for a request that ran in fast mode, billed at a premium (Opus 5.5, Opus 5 and
-   *  Opus 4.8, on Anthropic's API); absent at the standard speed */
+  /** `fast` for a request that ran in fast mode, billed at a premium; absent at the standard speed */
   speed?: 'fast'
 }
 

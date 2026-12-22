@@ -11,10 +11,10 @@
  * prompt is the request's whole input, cache reads and writes included; output and the cache's
  * rates follow the card the prompt chose.
  *
- * A request in fast mode (Opus 5.5, Opus 5 and Opus 4.8, on Anthropic's API and since 2.1.322 on
- * Vertex) is billed at twice the model's card, cache reads and writes too; the API's usage says so
- * (`speed: "fast"`). Since 2.1.321 fast mode falls back to standard speed on the same model when
- * fast serving is busy, so a session mixes the two: each request is priced at its own speed.
+ * A request in fast mode (Fable 5.2, Opus 5.5 and older, and Opus 5.6 on Google Cloud) is billed at
+ * twice the model's card, cache reads and writes too; the API's usage says so (`speed: "fast"`).
+ * Since 2.1.321 fast mode falls back to standard speed on the same model when fast serving is busy,
+ * so a session mixes the two: each request is priced at its own speed.
  */
 
 import { canonicalModelId } from './utils'
@@ -66,13 +66,15 @@ interface LongContextPrice {
   price: ModelPrice
 }
 
+// Opus and Sonnet 5.5 and later share a card: a version newer than this list is likelier to cost what
+// the one before it does than what 5.0 did
 const MODEL_PRICES: ReadonlyArray<{ pattern: RegExp; price: ModelPrice; longContext?: LongContextPrice }> = [
   { pattern: /(fable|mythos)-5-2/, price: { input: 8, output: 40, cacheRead: 0.2 } }, // 2.1.321, `fable` since
   { pattern: /(fable|mythos)-5-1/, price: { input: 10, output: 50, cacheRead: 0.25 } },
   { pattern: /(fable|mythos)-5/, price: { input: 10, output: 50, cacheRead: 1 } },
-  { pattern: /opus-5-5/, price: { input: 4, output: 20, cacheRead: 0.2 } },
+  { pattern: /opus-5-[5-9](?!\d)/, price: { input: 4, output: 20, cacheRead: 0.2 } },
   { pattern: /opus-(5|4-[5-8])/, price: { input: 5, output: 25, cacheRead: 0.5 } },
-  { pattern: /sonnet-5-5/, price: { input: 2, output: 10, cacheRead: 0.1 } }, // cache reads cut from 0.2 (2.1.296)
+  { pattern: /sonnet-5-[5-9](?!\d)/, price: { input: 2, output: 10, cacheRead: 0.1 } }, // cache reads cut from 0.2 (2.1.296)
   { pattern: /sonnet-5/, price: { input: 2, output: 10, cacheRead: 0.2 } },
   { pattern: /sonnet-4/, price: { input: 3, output: 15, cacheRead: 0.3 } },
   {

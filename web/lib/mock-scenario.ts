@@ -66,7 +66,7 @@ const NORMAL_MOCK_SCENARIO: SimulationEvent[] = [
   { time: 9.7, type: 'message', payload: { agent: 'orchestrator', content: 'Dispatching agents for parallel research and schema analysis...' } },
   { time: 9.9, type: 'subagent_dispatch', payload: { parent: 'orchestrator', child: 'explore-agent', task: 'Deep-dive into payment flow and DB schema' } },
   { time: 9.9, type: 'subagent_dispatch', payload: { parent: 'orchestrator', child: 'research-agent', task: 'Research Stripe & PayPal API patterns' } },
-  { time: 10.2, type: 'agent_spawn', payload: { name: 'explore-agent', parent: 'orchestrator', task: 'Analyze payment flow and database schema', model: 'claude-opus-5-5', fork: true } },
+  { time: 10.2, type: 'agent_spawn', payload: { name: 'explore-agent', parent: 'orchestrator', task: 'Analyze payment flow and database schema', model: 'claude-opus-5-6', fork: true } },
   { time: 10.2, type: 'agent_spawn', payload: { name: 'research-agent', parent: 'orchestrator', task: 'Research Stripe & PayPal integration patterns', model: 'claude-haiku-4-5', autoCompactWindow: 150_000 } },
   { time: 10.5, type: 'context_update', payload: { agent: 'explore-agent', tokens: 1800, breakdown: { systemPrompt: 1400, userMessages: 400, toolResults: 0, reasoning: 0, subagentResults: 0 } } },
   { time: 10.5, type: 'context_update', payload: { agent: 'research-agent', tokens: 1800, breakdown: { systemPrompt: 1400, userMessages: 400, toolResults: 0, reasoning: 0, subagentResults: 0 } } },
@@ -223,7 +223,7 @@ const NORMAL_MOCK_SCENARIO: SimulationEvent[] = [
 const step = (time: number, agent: string, stopReason: string, input: number, output: number, cacheRead: number, cacheWrite: number, effort = 'high', model?: string): SimulationEvent => ({
   time, type: 'model_step',
   payload: {
-    agent, model: model ?? (agent === 'orchestrator' ? 'claude-opus-5-5' : 'claude-sonnet-5-5'), effort, stopReason,
+    agent, model: model ?? (agent === 'orchestrator' ? 'claude-opus-5-6' : 'claude-sonnet-5-6'), effort, stopReason,
     usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheWrite },
   },
 })
@@ -235,9 +235,9 @@ const MODEL_STEPS: SimulationEvent[] = [
   step(7.9, 'orchestrator', 'tool_use', 250, 1400, 9800, 1600),
   step(10.0, 'orchestrator', 'tool_use', 200, 600, 11800, 700),
   // A fork: its first request reads its parent's context from the cache
-  step(11.5, 'explore-agent', 'tool_use', 120, 220, 11_800, 1500, 'low', 'claude-opus-5-5'),
+  step(11.5, 'explore-agent', 'tool_use', 120, 220, 11_800, 1500, 'low', 'claude-opus-5-6'),
   step(12.0, 'research-agent', 'tool_use', 1800, 260, 0, 1500, 'high', 'claude-haiku-4-5'),
-  step(13.6, 'explore-agent', 'end_turn', 120, 900, 13_300, 900, 'low', 'claude-opus-5-5'),
+  step(13.6, 'explore-agent', 'end_turn', 120, 900, 13_300, 900, 'low', 'claude-opus-5-6'),
   step(17.0, 'research-agent', 'tool_use', 150, 300, 8800, 1200, 'high', 'claude-haiku-4-5'),
   step(21.2, 'research-agent', 'end_turn', 140, 1700, 10500, 600, 'high', 'claude-haiku-4-5'),
   step(22.5, 'orchestrator', 'tool_use', 300, 2600, 21000, 3200, 'xhigh'),
@@ -428,7 +428,7 @@ const BRIDGE_EVENTS: SimulationEvent[] = [
   { time: 71.0, type: 'message', payload: { agent: 'orchestrator', role: 'user', content: '/compact keep the adapter design and the open follow-ups' } },
   { time: 71.3, type: 'context_compaction', payload: { agent: 'orchestrator', phase: 'start', trigger: 'manual', at: minutesAgo(0) } },
   { time: 75.2, type: 'context_compaction', payload: { agent: 'orchestrator', phase: 'end', trigger: 'manual', tokensBefore: 70_100, tokensAfter: 6_100, durationMs: 3_900, at: minutesAgo(0),
-    usage: { input_tokens: 2_100, output_tokens: 1_850, cache_read_input_tokens: 68_000, cache_creation_input_tokens: 0 }, model: 'claude-opus-5-5' } },
+    usage: { input_tokens: 2_100, output_tokens: 1_850, cache_read_input_tokens: 68_000, cache_creation_input_tokens: 0 }, model: 'claude-opus-5-6' } },
 ]
 
 /** The tools that only read: their calls' ends say so, as the bridge mod reports a call whose tool
