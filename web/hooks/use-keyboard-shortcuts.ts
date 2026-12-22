@@ -6,17 +6,20 @@ export function useKeyboardShortcuts(actions: {
   toggleTranscript: () => void
   toggleTimeline: () => void
   toggleHorizon: () => void
+  toggleSky: () => void
+  /** Escape, with nothing left to close: out to the sky */
+  leaveSession: () => void
   toggleWormholeLog: () => void
   toggleHexGrid: () => void
   toggleStats: () => void
   toggleCostOverlay: () => void
   zoomToFit: () => void
-  clearSelection: () => void
   deselectAgent: () => void
-  closeTranscript: () => void
   toggleMute: () => void
   setSpeed: (speed: number) => void
   selectedAgentId: string | null
+  /** The sky covers the session's own views: their keys rest */
+  isSkyOpen: boolean
 }): void {
   const actionsRef = useRef(actions)
   actionsRef.current = actions
@@ -24,7 +27,10 @@ export function useKeyboardShortcuts(actions: {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      // The browser's own shortcuts, such as Cmd+A (AltGr, which types `$` on some layouts, is Ctrl+Alt)
+      if (e.metaKey || (e.ctrlKey && !e.altKey)) return
       const a = actionsRef.current
+      if (a.isSkyOpen && !['a', 'A', 'm', 'M'].includes(e.key)) return
 
       switch (e.key) {
         case ' ':
@@ -48,8 +54,11 @@ export function useKeyboardShortcuts(actions: {
           }
           break
         case 'Escape':
-          a.clearSelection()
-          a.closeTranscript()
+          a.leaveSession()
+          break
+        case 'a':
+        case 'A':
+          a.toggleSky()
           break
         case 'c':
         case 'C':

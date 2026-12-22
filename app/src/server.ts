@@ -11,7 +11,8 @@ import { serveStatic } from './static'
 interface ServerOptions {
   port: number
   openBrowser: boolean
-  workspace: string
+  /** Follow only the sessions in this folder and below it: every one when left out */
+  workspace?: string
   verbose?: boolean
 }
 

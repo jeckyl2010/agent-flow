@@ -10,20 +10,22 @@ import * as os from 'os'
 
 import { HookServer } from '../core/src/hook-server'
 import { AgentEvent, SessionInfo, SessionLifecycleEvent, WatchedSession } from '../core/src/protocol'
+import { projectName } from '../core/src/project'
 import { TranscriptParser } from '../core/src/transcript-parser'
 import { readNewFileLines, foldPathCase } from '../core/src/fs-utils'
 import { scanSubagentsDir, readSubagentNewLines } from '../core/src/subagent-watcher'
 import { handlePermissionDetection } from '../core/src/permission-detection'
 import { CodexSessionWatcher } from '../core/src/codex-session-watcher'
 import {
-  INACTIVITY_TIMEOUT_MS, SCAN_INTERVAL_MS, ACTIVE_SESSION_AGE_S, POLL_FALLBACK_MS,
+  INACTIVITY_TIMEOUT_MS, RETIRE_SESSION_MS, SCAN_INTERVAL_MS, ACTIVE_SESSION_AGE_S, POLL_FALLBACK_MS,
   SESSION_ID_DISPLAY, ORCHESTRATOR_NAME,
   HOOK_SERVER_NOT_STARTED, WORKSPACE_HASH_LENGTH,
 } from '../core/src/constants'
 import { createWatchedSession } from '../core/src/watched-session'
 import { setLogLevel } from '../core/src/logger'
+import { createEventHistory } from './event-history'
+import { turnEndEvent } from './catch-up'
 
-const MAX_EVENT_BUFFER = 5000
 const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agent-flow')
 const CLAUDE_DIR = path.join(os.homedir(), '.claude', 'projects')
 
@@ -54,40 +56,56 @@ function broadcast(data: string) {
 
 // ─── Event buffering ────────────────────────────────────────────────────────
 
-const eventBuffer = new Map<string, AgentEvent[]>()
+const history = createEventHistory()
+
+/** While a transcript is first read: when it was last written, which is when what it holds happened */
+let catchingUpAt: number | undefined
+const happenedAt = () => catchingUpAt ?? Date.now()
 
 function broadcastEvent(event: AgentEvent) {
   const sid = event.sessionId?.slice(0, SESSION_ID_DISPLAY) || '?'
   log(`[event] ${event.type} (session ${sid})`)
 
-  if (event.sessionId) {
-    let buf = eventBuffer.get(event.sessionId) || []
-    buf.push(event)
-    if (buf.length > MAX_EVENT_BUFFER) {
-      buf = buf.slice(buf.length - MAX_EVENT_BUFFER)
-    }
-    eventBuffer.set(event.sessionId, buf)
-  }
-
-  broadcast(JSON.stringify({ type: 'agent-event', event }))
+  broadcast(JSON.stringify({ type: 'agent-event', event: history.add(event, event.at ?? happenedAt()) }))
 }
 
 function broadcastSessionLifecycle(type: SessionLifecycleEvent['type'], sessionId: string, label: string) {
   if (type === 'started') {
     broadcast(JSON.stringify({
       type: 'session-started',
-      session: { id: sessionId, label, status: 'active', startTime: Date.now(), lastActivityTime: Date.now() } as SessionInfo,
+      session: {
+        id: sessionId, label, startTime: happenedAt(), lastActivityTime: happenedAt(),
+        ...sessionInfo(sessionId), status: 'active',
+      } satisfies SessionInfo,
     }))
   } else if (type === 'ended') {
     broadcast(JSON.stringify({ type: 'session-ended', sessionId }))
   } else if (type === 'updated') {
-    broadcast(JSON.stringify({ type: 'session-updated', sessionId, label }))
+    const { title, cwd, project } = sessionInfo(sessionId) ?? {}
+    broadcast(JSON.stringify({ type: 'session-updated', sessionId, label, title, cwd, project }))
+  }
+}
+
+/** What the web is told of a session, whichever runtime it is */
+function sessionInfo(sessionId: string): SessionInfo | undefined {
+  const session = sessions.get(sessionId)
+  return session ? claudeSessionInfo(session) : codexWatcher?.getActiveSessions().find(s => s.id === sessionId)
+}
+
+function claudeSessionInfo(session: WatchedSession): SessionInfo {
+  return {
+    id: session.sessionId, label: session.label,
+    status: session.sessionCompleted ? 'completed' : 'active',
+    startTime: session.sessionStartTime, lastActivityTime: session.lastActivityTime,
+    ...(session.title ? { title: session.title } : {}),
+    ...(session.cwd ? { cwd: session.cwd, project: projectName(session.cwd) } : {}),
   }
 }
 
 // ─── Session watcher ────────────────────────────────────────────────────────
 
 const sessions = new Map<string, WatchedSession>()
+let codexWatcher: CodexSessionWatcher | null = null
 
 function elapsed(sessionId?: string): number {
   if (sessionId) {
@@ -133,7 +151,7 @@ function resetInactivityTimer(sessionId: string) {
   if (!session) return
 
   const wasCompleted = session.sessionCompleted
-  session.lastActivityTime = Date.now()
+  session.lastActivityTime = happenedAt()
   session.sessionCompleted = false
 
   if (wasCompleted) {
@@ -154,17 +172,44 @@ function resetInactivityTimer(sessionId: string) {
       broadcastEvent({
         time: elapsed(sessionId),
         type: 'agent_complete',
-        payload: { name: ORCHESTRATOR_NAME },
+        // Gone quiet, which is not a turn's end: a wait for you can outlast it
+        payload: { name: ORCHESTRATOR_NAME, inactive: true },
         sessionId,
       })
       broadcastSessionLifecycle('ended', sessionId, session.label)
     }
-  }, INACTIVITY_TIMEOUT_MS)
+  }, Math.max(0, INACTIVITY_TIMEOUT_MS - (Date.now() - session.lastActivityTime)))
 }
 
-function watchSession(sessionId: string, filePath: string) {
+/** Lets go of a session nothing has happened in for hours: with every project followed, they add up.
+ *  Written to again, the next scan takes it up afresh */
+function retireSession(session: WatchedSession) {
+  sessions.delete(session.sessionId)
+  closeSession(session)
+  history.forget(session.sessionId)
+  broadcast(JSON.stringify({ type: 'session-removed', sessionId: session.sessionId }))
+}
+
+function closeSession(session: WatchedSession) {
+  session.fileWatcher?.close()
+  session.subagentsDirWatcher?.close()
+  for (const sub of session.subagentWatchers.values()) {
+    sub.watcher?.close()
+    if (sub.permissionTimer) clearTimeout(sub.permissionTimer)
+  }
+  if (session.pollTimer) clearInterval(session.pollTimer)
+  if (session.inactivityTimer) clearTimeout(session.inactivityTimer)
+  if (session.permissionTimer) clearTimeout(session.permissionTimer)
+}
+
+function watchSession(sessionId: string, filePath: string, writtenAt: number) {
+  catchingUpAt = writtenAt
+  try { startWatching(sessionId, filePath) } finally { catchingUpAt = undefined }
+}
+
+function startWatching(sessionId: string, filePath: string) {
   const defaultLabel = `Session ${sessionId.slice(0, SESSION_ID_DISPLAY)}`
-  const session = createWatchedSession(sessionId, filePath, { label: defaultLabel, lastActivityTime: Date.now() })
+  const session = createWatchedSession(sessionId, filePath, { label: defaultLabel, lastActivityTime: happenedAt() })
   sessions.set(sessionId, session)
 
   const stat = fs.statSync(filePath)
@@ -183,6 +228,8 @@ function watchSession(sessionId: string, filePath: string) {
   emitContextUpdate(ORCHESTRATOR_NAME, session, sessionId)
   parser.emitUsageCatchUp(ORCHESTRATOR_NAME, catchUpEntries, session, sessionId)
   parser.emitCatchUpEntries(catchUpEntries, session, sessionId)
+  const turnEnd = turnEndEvent(catchUpEntries)
+  if (turnEnd) emitEvent(turnEnd, sessionId)
 
   session.fileWatcher = fs.watch(filePath, (eventType) => {
     if (eventType === 'change') readNewLines(sessionId)
@@ -210,9 +257,13 @@ function readNewLines(sessionId: string) {
   const result = readNewFileLines(session.filePath, session.fileSize)
   if (!result) return
   session.fileSize = result.newSize
+  const { cwd } = session
   for (const line of result.lines) {
     parser.processTranscriptLine(line, ORCHESTRATOR_NAME, session.pendingToolCalls, session.seenToolUseIds, sessionId, session.seenMessageHashes)
   }
+
+  // A transcript started empty says where it runs only now
+  if (session.cwd !== cwd) broadcastSessionLifecycle('updated', sessionId, session.label)
 
   handlePermissionDetection(watcherDelegate, ORCHESTRATOR_NAME, session.pendingToolCalls, session, sessionId, session.sessionCompleted, true)
   scanSubagentsDir(watcherDelegate, parser, sessionId)
@@ -221,29 +272,33 @@ function readNewLines(sessionId: string) {
 
 // ─── Session scanner ────────────────────────────────────────────────────────
 
-function scanForActiveSessions(workspace: string) {
-  if (!fs.existsSync(CLAUDE_DIR)) return
+/** The folder's name among Claude Code's project directories */
+function encodeWorkspace(workspace: string): string {
+  return normalizePath(workspace).replace(/[^a-zA-Z0-9]/g, '-')
+}
 
-  let resolved = workspace
-  try { resolved = fs.realpathSync(resolved) } catch {}
-  const encoded = resolved.replace(/[^a-zA-Z0-9]/g, '-')
-
-  const dirsToScan: string[] = []
+/** Whether a project directory is the workspace's or one below it: every one is without a workspace */
+function isFollowed(dirName: string, workspace: string | undefined): boolean {
+  if (!workspace) return true
   // Case-folded on Windows — some shells report `c:\...` while Claude Code
   // encodes `C--...`, so exact string matching never found the project dir there.
-  const encodedFolded = foldPathCase(encoded)
+  const encoded = foldPathCase(encodeWorkspace(workspace))
+  const name = foldPathCase(dirName)
+  return name === encoded || name.startsWith(encoded + '-')
+}
+
+function scanForActiveSessions(workspace: string | undefined) {
+  if (!fs.existsSync(CLAUDE_DIR)) return
+
+  const dirsToScan: string[] = []
   try {
     for (const dir of fs.readdirSync(CLAUDE_DIR, { withFileTypes: true })) {
-      if (!dir.isDirectory()) continue
-      const nameFolded = foldPathCase(dir.name)
-      if (nameFolded === encodedFolded || nameFolded.startsWith(encodedFolded + '-')) {
-        dirsToScan.push(path.join(CLAUDE_DIR, dir.name))
-      }
+      if (dir.isDirectory() && isFollowed(dir.name, workspace)) dirsToScan.push(path.join(CLAUDE_DIR, dir.name))
     }
   } catch {
     // readdir failed — fall back to the exact-match dir if it exists
-    const projectDir = path.join(CLAUDE_DIR, encoded)
-    if (fs.existsSync(projectDir)) dirsToScan.push(projectDir)
+    const projectDir = workspace && path.join(CLAUDE_DIR, encodeWorkspace(workspace))
+    if (projectDir && fs.existsSync(projectDir)) dirsToScan.push(projectDir)
   }
 
   for (const dirPath of dirsToScan) {
@@ -268,10 +323,14 @@ function scanForActiveSessions(workspace: string) {
 
         const ageSeconds = (Date.now() - newestMtime) / 1000
         if (ageSeconds <= ACTIVE_SESSION_AGE_S && !sessions.has(sessionId)) {
-          watchSession(sessionId, filePath)
+          watchSession(sessionId, filePath, newestMtime)
         }
       }
     } catch {}
+  }
+
+  for (const session of [...sessions.values()]) {
+    if (Date.now() - session.lastActivityTime > RETIRE_SESSION_MS) retireSession(session)
   }
 }
 
@@ -314,7 +373,8 @@ export interface Relay {
 export type RelayRuntimeMode = 'claude' | 'codex' | 'auto'
 
 export interface RelayOptions {
-  workspace: string
+  /** Follow only the sessions in this folder and below it: every one on the machine when left out */
+  workspace?: string
   verbose?: boolean
   /** Which runtimes to watch. Defaults to AGENT_FLOW_RUNTIME env var, or 'auto'. */
   runtime?: RelayRuntimeMode
@@ -354,18 +414,19 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
     }
 
     hookServer.onEvent((event: AgentEvent) => {
-      broadcast(JSON.stringify({ type: 'agent-event', event }))
+      broadcastEvent(event)
     })
 
-    writeDiscoveryFile(hookPort, workspace)
+    // The hooks and the mod look for a host whose folder contains theirs. Following everything, that
+    // is the home folder: a session outside it is read from its transcript alone
+    writeDiscoveryFile(hookPort, workspace ?? os.homedir())
 
     scanForActiveSessions(workspace)
     scanInterval = setInterval(() => scanForActiveSessions(workspace), SCAN_INTERVAL_MS)
 
-    const resolved = (() => { try { return fs.realpathSync(workspace) } catch { return workspace } })()
-    const encoded = resolved.replace(/[^a-zA-Z0-9]/g, '-')
-    const projectDir = path.join(CLAUDE_DIR, encoded)
-    if (fs.existsSync(projectDir)) {
+    // One folder's sessions show up at once; for all of them, the scan each second is enough
+    const projectDir = workspace && path.join(CLAUDE_DIR, encodeWorkspace(workspace))
+    if (projectDir && fs.existsSync(projectDir)) {
       try {
         projectDirWatcher = fs.watch(projectDir, (_eventType, filename) => {
           if (filename?.endsWith('.jsonl')) scanForActiveSessions(workspace)
@@ -376,8 +437,7 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
 
   // ─── Codex runtime ────────────────────────────────────────────────────────
   // Watch Codex rollouts in parallel. No-op if ~/.codex/sessions doesn't
-  // exist or no sessions match the current workspace.
-  let codexWatcher: CodexSessionWatcher | null = null
+  // exist or no sessions match the workspace.
   if (wantCodex) {
     codexWatcher = new CodexSessionWatcher(workspace)
     codexWatcher.onEvent((event) => broadcastEvent(event))
@@ -409,29 +469,23 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
       const sessionList: SessionInfo[] = []
       for (const session of sessions.values()) {
         if (!session.sessionDetected) continue
-        sessionList.push({
-          id: session.sessionId, label: session.label,
-          status: session.sessionCompleted ? 'completed' : 'active',
-          startTime: session.sessionStartTime, lastActivityTime: session.lastActivityTime,
-        })
+        sessionList.push(claudeSessionInfo(session))
       }
       if (codexWatcher) sessionList.push(...codexWatcher.getActiveSessions())
       if (sessionList.length > 0) {
         sendSSE(res, { type: 'session-list', sessions: sessionList })
       }
 
-      // Replay buffered events for the most recent active session
+      // Replay every session's history, the most recent active one's first
       const sorted = sessionList.toSorted((a, b) => {
         const aActive = a.status === 'active' ? 1 : 0
         const bActive = b.status === 'active' ? 1 : 0
         if (aActive !== bActive) return bActive - aActive
         return b.lastActivityTime - a.lastActivityTime
       })
-      if (sorted.length > 0) {
-        const buffered = eventBuffer.get(sorted[0].id)
-        if (buffered) {
-          sendSSE(res, { type: 'agent-event-batch', events: buffered })
-        }
+      for (const { id } of sorted) {
+        const events = history.of(id)
+        if (events.length > 0) sendSSE(res, { type: 'agent-event-batch', events })
       }
     },
 
@@ -445,11 +499,7 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
         hookServer?.dispose()
         if (scanInterval) clearInterval(scanInterval)
         projectDirWatcher?.close()
-        for (const session of sessions.values()) {
-          session.fileWatcher?.close()
-          if (session.pollTimer) clearInterval(session.pollTimer)
-          if (session.inactivityTimer) clearTimeout(session.inactivityTimer)
-        }
+        for (const session of sessions.values()) closeSession(session)
       }
       codexWatcher?.dispose()
     },

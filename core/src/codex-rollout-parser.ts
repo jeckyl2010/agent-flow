@@ -31,6 +31,7 @@
  * in future, add mapping here.
  */
 
+import * as path from 'path'
 import { AgentEvent } from './protocol'
 import {
   ORCHESTRATOR_NAME, HASH_PREFIX_MAX, MESSAGE_MAX, PREVIEW_MAX, RESULT_MAX,
@@ -470,6 +471,8 @@ export class CodexRolloutParser {
         args: argsSummary,
         preview: `${name}: ${argsSummary}`.slice(0, PREVIEW_MAX),
         inputData: extractInputData(name, { patch: rawInput }),
+        // Patches name files from the folder they run in
+        ...(filePath ? { filePath: path.resolve(state.cwd ?? '/', filePath) } : {}),
       },
     })
   }
@@ -515,11 +518,15 @@ export class CodexRolloutParser {
         return this.handleAgentReasoning(payload, state)
       case 'token_count':
         return this.handleTokenCount(payload, state)
+      // The turn is over: your move
+      case 'task_complete':
+      case 'turn_aborted':
+        return this.delegate.emit({ time: this.delegate.elapsed(), type: 'agent_idle', payload: { name: ORCHESTRATOR_NAME } })
       // Other event_msg types are either mirrors of response_item content
       // (agent_message, user_message, exec_command_end, patch_apply_end) or
-      // metadata we don't currently surface (task_started, task_complete,
-      // turn_aborted, context_compacted — the latter paired with the
-      // top-level `compacted` record which we handle authoritatively).
+      // metadata we don't currently surface (task_started,
+      // context_compacted — the latter paired with the top-level
+      // `compacted` record which we handle authoritatively).
     }
   }
 

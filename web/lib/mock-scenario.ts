@@ -449,13 +449,14 @@ export const MOCK_DURATION = (MOCK_SCENARIO.at(-1)?.time ?? -10) + 10
 export interface TourStop {
   at: number
   horizon?: boolean
+  sky?: boolean
   timeline?: boolean
   wormholeLog?: boolean
 }
 
 /**
  * The demo's tour of the views, in step with the scenario: the canvas while agents fan out, the
- * time horizon as they land, the canvas as the research agent is resumed, the timeline through the
+ * time horizon as they land, the canvas as the research agent is resumed, the sky of all sessions, the timeline through the
  * tests (its resumed mark), the canvas as a Code Mode script fans out its calls, then as the docs agent works in the background past the turn's end,
  * the wormhole log counting down to idle compaction once the main agent is idle again,
  * the canvas for the compaction's wormhole, then the horizon with its mark on the disk and the
@@ -465,6 +466,7 @@ export const DEMO_TOUR: TourStop[] = stressLevel ? [] : [
   { at: 0 },
   { at: 22, horizon: true },
   { at: 31 },
+  { at: 38.5, sky: true },
   { at: 45.5, timeline: true },
   { at: 50.2 },
   { at: 53 },

@@ -21,6 +21,7 @@ import {
 } from './constants'
 import { readNewFileLines } from './fs-utils'
 import { createLogger } from './logger'
+import { projectName } from './project'
 import {
   CodexRolloutParser, CodexRolloutState, createCodexRolloutState,
 } from './codex-rollout-parser'
@@ -155,6 +156,7 @@ export class CodexSessionWatcher implements TypedDisposable {
       status: s.sessionCompleted ? 'completed' : 'active',
       startTime: s.sessionStartTime,
       lastActivityTime: s.lastActivityTime,
+      ...(s.rolloutState.cwd ? { cwd: s.rolloutState.cwd, project: projectName(s.rolloutState.cwd) } : {}),
     }))
   }
 
@@ -264,7 +266,8 @@ export class CodexSessionWatcher implements TypedDisposable {
     // Build the parser once per session so the delegate closures capture the
     // right session reference and re-emission is stateless on this side.
     const parser = new CodexRolloutParser({
-      emit: (event) => this._onEvent.fire({ ...event, sessionId }),
+      // Stamped with when it happened: a rollout first read now may be from an hour ago
+      emit: (event) => this._onEvent.fire({ ...event, sessionId, at: this.sessions.get(sessionId)?.lastActivityTime }),
       elapsed: () => {
         const s = this.sessions.get(sessionId)
         return s ? (Date.now() - s.sessionStartTime) / 1000 : 0
@@ -320,7 +323,8 @@ export class CodexSessionWatcher implements TypedDisposable {
     if (!result) return
     session.fileSize = result.newSize
     session.fileTail = result.tail
-    session.lastActivityTime = Date.now()
+    // First read as it is attached, the rollout keeps its own time
+    if (session.sessionDetected) session.lastActivityTime = Date.now()
 
     // Re-activate if the session had been marked complete on inactivity —
     // new content means the user resumed the Codex CLI.
@@ -348,11 +352,11 @@ export class CodexSessionWatcher implements TypedDisposable {
       this._onEvent.fire({
         time: (Date.now() - session.sessionStartTime) / 1000,
         type: 'agent_complete',
-        payload: { name: ORCHESTRATOR_NAME, sessionEnd: true },
+        payload: { name: ORCHESTRATOR_NAME, sessionEnd: true, inactive: true },
         sessionId,
       })
       this._onSessionLifecycle.fire({ type: 'ended', sessionId, label: session.label })
-    }, INACTIVITY_TIMEOUT_MS)
+    }, Math.max(0, INACTIVITY_TIMEOUT_MS - (Date.now() - session.lastActivityTime)))
   }
 
   dispose(): void {

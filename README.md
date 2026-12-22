@@ -12,6 +12,12 @@ Code.
 
 ## What you see
 
+- **The sky.** Every session on your machine at once, whichever folder it runs in. Each is a sun,
+  and its subagents are moons. You are the black hole in the middle, and the more a session wants
+  from you, the closer it is: one waiting for your answer or permission turns amber and falls
+  towards you, a working one orbits farther out, and a quiet one dims at the rim. Each project keeps its own part of the sky, brightness is activity,
+  and the ring is how full the context is. A red arc joins two sessions that changed the same file
+  in the last half hour. Click a star to fly into its session, and press `Esc` to fly back out.
 - **The canvas.** Each agent is a node, and its subagents, teammates and workflow agents branch
   off it. Tool calls fly out and return, answers stream in, and a heartbeat pulses with each model
   request. Click anything to inspect it.
@@ -31,9 +37,11 @@ Code.
 - **Timeline, transcript and files.** Every agent's activity over time, the conversation (with the
   images and documents you sent), and which files got the most attention.
 
+![The sky: eight sessions in four projects, two of them waiting for an answer in the middle, and an arc between two that changed the same file](docs/screenshots/sky.jpg)
+
 ![The time horizon: where the session's time went, the prompt cache and when the context will compact](docs/screenshots/time-horizon.jpg)
 
-Several sessions show side by side as tabs. Claude Code is read from its hooks and transcripts,
+Inside a session, the others show side by side as tabs. Claude Code is read from its hooks and transcripts,
 and Codex from its rollout files.
 
 | Key | | Key | |
@@ -44,6 +52,7 @@ and Codex from its rollout files.
 | `f` | file attention | `g` | hex grid |
 | `F` | zoom to fit | `s` | stats |
 | `1`–`4` | playback speed | `m` | mute |
+| `a` | the sky: all sessions | `Esc` | close what is open, then out to the sky |
 
 ## Run it
 
@@ -58,11 +67,12 @@ pnpm run setup      # adds Agent Flow's hooks to ~/.claude/settings.json (once)
 pnpm run dev        # the web app on http://localhost:3000, and the event relay
 ```
 
-Start Claude Code in another terminal and the session appears. The relay follows the sessions in
-the folder you started `pnpm run dev` from and below it: to follow a project, start it from there
-with `pnpm --dir <agent-flow> dev`, or from a parent folder such as `~/Repos` to follow them all.
-`pnpm run dev:demo` plays a
-demo session with a tour of the views, without Claude Code.
+Start Claude Code in any folder and the session appears in the sky, as does every session active in
+the last hour. To follow only one folder and those below it, name it:
+`AGENT_FLOW_WORKSPACE=~/Repos/shop pnpm run dev`, or `--folder ~/Repos/shop` with the standalone app.
+A session outside your home folder is followed from its transcript alone, without the hooks or the
+bridge mod. `pnpm run dev:demo` plays a demo session with a tour of the views, and a sky of made-up
+sessions, without Claude Code.
 
 ## The bridge mod (recommended)
 
@@ -113,6 +123,7 @@ hooks and transcripts.
 
 | Where | Setting | |
 |---|---|---|
+| Environment | `AGENT_FLOW_WORKSPACE` | with `pnpm run dev`: follow only this folder's sessions, and those below it |
 | Environment | `AGENT_FLOW_RUNTIME` | `auto` (both, the default), `claude` or `codex` |
 | Environment | `CODEX_HOME` | a Codex install outside `~/.codex` |
 
