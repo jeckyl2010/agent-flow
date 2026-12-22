@@ -13,12 +13,15 @@ const near = (actual: number, expected: number) => assert.ok(Math.abs(actual - e
 
 test('versions within a family are priced apart', () => {
   assert.deepEqual(modelPrice('claude-opus-5-5'), { input: 4, output: 20, cacheRead: 0.2 })
+  assert.deepEqual(modelPrice('claude-opus-5-6'), { input: 4, output: 20, cacheRead: 0.2 })
+  assert.deepEqual(modelPrice('claude-opus-5-20260401'), { input: 5, output: 25, cacheRead: 0.5 }) // a date, not a version
   assert.deepEqual(modelPrice('claude-opus-5'), { input: 5, output: 25, cacheRead: 0.5 })
   assert.deepEqual(modelPrice('claude-opus-4-8'), { input: 5, output: 25, cacheRead: 0.5 })
   assert.deepEqual(modelPrice('claude-fable-5-2'), { input: 8, output: 40, cacheRead: 0.2 })
   assert.deepEqual(modelPrice('claude-fable-5-1'), { input: 10, output: 50, cacheRead: 0.25 })
   assert.deepEqual(modelPrice('claude-fable-5'), { input: 10, output: 50, cacheRead: 1 })
   assert.deepEqual(modelPrice('claude-sonnet-5-5'), { input: 2, output: 10, cacheRead: 0.1 })
+  assert.deepEqual(modelPrice('claude-sonnet-5-6'), { input: 2, output: 10, cacheRead: 0.1 })
   assert.deepEqual(modelPrice('claude-sonnet-5'), { input: 2, output: 10, cacheRead: 0.2 })
   assert.deepEqual(modelPrice('claude-sonnet-4-6'), { input: 3, output: 15, cacheRead: 0.3 })
   assert.deepEqual(modelPrice('claude-haiku-4-5-20251001'), { input: 1, output: 5, cacheRead: 0.1 })
@@ -52,6 +55,8 @@ test('a request in fast mode is billed at twice the card, cache reads and writes
   // Opus 5.5 fast: $8 / $40, cache reads $0.40, 5-minute writes $10
   near(stepCost({ ...usage(1e6, 1e6, 1e6, 1e6), speed: 'fast' }, 'claude-opus-5-5'), 8 + 40 + 0.4 + 10)
   // Opus 5 and 4.8 fast: $10 / $50
+  near(stepCost({ ...usage(1e6, 1e6), speed: 'fast' }, 'claude-opus-5-6'), 48)
+  near(stepCost({ ...usage(1e6, 1e6), speed: 'fast' }, 'claude-fable-5-2'), 96)
   near(stepCost({ ...usage(1e6, 1e6), speed: 'fast' }, 'claude-opus-5'), 60)
   near(stepCost({ ...usage(1e6, 1e6), speed: 'fast' }, 'claude-opus-4-8'), 60)
 })

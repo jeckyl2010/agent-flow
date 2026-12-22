@@ -27,7 +27,7 @@ import { summarizeInput, summarizeResult, extractInputData, detectError, buildDi
 import { estimateTokensFromContent, estimateTokensFromText } from './token-estimator'
 import { createLogger } from './logger'
 import { isModSession } from './mod-sessions'
-import { recordTranscriptUsage, parseTranscriptStep, modelStepPayload } from './transcript-usage'
+import { answeringModel, recordTranscriptUsage, parseTranscriptStep, modelStepPayload } from './transcript-usage'
 import { canIdleCompact, isCompactionDisabled } from './idle-compaction'
 import { shellBackground } from './background-calls'
 
@@ -317,13 +317,14 @@ export class TranscriptParser {
 
     // Extract model from assistant messages (updates tokensMax on the frontend).
     // Per-agent tracking: re-emit when the model changes (e.g. /model switch).
-    if (session && entry.type === 'assistant' && msg.model && session.modelDetectedAgents.get(agentName) !== msg.model) {
-      session.modelDetectedAgents.set(agentName, msg.model)
-      if (!session.model) session.model = msg.model
+    const model = entry.type === 'assistant' ? answeringModel(msg.model) : undefined
+    if (session && model && session.modelDetectedAgents.get(agentName) !== model) {
+      session.modelDetectedAgents.set(agentName, model)
+      if (!session.model) session.model = model
       this.delegate.emit({
         time: this.delegate.elapsed(sessionId),
         type: 'model_detected',
-        payload: { agent: agentName, model: msg.model },
+        payload: { agent: agentName, model },
       }, sessionId)
     }
 
@@ -846,8 +847,8 @@ export class TranscriptParser {
           }
           recordTranscriptUsage(entry, ORCHESTRATOR_NAME, session)
           // Extract model from first assistant message
-          if (entry.type === 'assistant' && entry.message?.model && !session.model) {
-            session.model = entry.message.model
+          if (entry.type === 'assistant' && !session.model) {
+            session.model = answeringModel(entry.message?.model) ?? session.model
           }
           // Collect emittable entries (user and assistant turns)
           if (entry.type === 'user' || entry.type === 'assistant') {
