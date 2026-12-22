@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The sky** — every session at once: a star each, nearer the middle the more it wants from you, with its subagents as moons, its context as a ring, and an arc between two sessions that changed the same file. Click to fly in, `Esc` to fly out, `a` to toggle. The page opens on it
+- **Every session is followed by default** — wherever Agent Flow is started. `AGENT_FLOW_WORKSPACE=<folder>` (`pnpm run dev`) or `--folder <path>` (the app) limits it to one folder, which used to be the folder it was started in
+- A page that opens or reconnects gets the history of every session, hook events included, not just the latest session's transcript; sessions active in the last hour are picked up (was 10 minutes), and let go after two quiet hours
+- A session that starts no longer takes the screen from the one you are looking at
+- Slash commands name their session as typed, not by the tags the transcript records them in; a Codex turn's end is shown
 - **VS Code extension removed** — Agent Flow runs in the browser only (`pnpm run dev`, or the standalone app). The hook server, parsers and watchers moved from `extension/` to `core/`
 - **Dependencies** — Vite 8.4.4 (fixes GHSA-p4f5-76q4-ffq7), TypeScript 7.1 and the other packages updated, `tw-animate-css` removed; Node.js 22 is the minimum
 - **Telemetry removed** — Agent Flow reports nothing anywhere. `AGENT_FLOW_TELEMETRY`, the Supabase sync and `~/.agent-flow/` are gone; an existing `~/.agent-flow/` folder can be deleted

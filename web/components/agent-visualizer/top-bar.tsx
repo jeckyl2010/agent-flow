@@ -74,11 +74,16 @@ export interface TopBarProps {
   showCostOverlay: boolean
   showTimeline: boolean
   showHorizon: boolean
+  /** The sky of every session: what belongs to one session leaves the bar while it is open */
+  showSky: boolean
+  /** Sessions waiting on your answer or permission */
+  needsYou: number
   showWormholeLog: boolean
   isMuted: boolean
   onTogglePanel: (panel: 'files' | 'transcript' | 'cost') => void
   onToggleTimeline: () => void
   onToggleHorizon: () => void
+  onToggleSky: () => void
   onToggleWormholeLog: () => void
   onToggleMute: () => void
 }
@@ -87,13 +92,22 @@ export const TopBar = memo(function TopBar({
   sessions, selectedSessionId, sessionsWithActivity,
   onSelectSession, onCloseSession,
   agentCount, totalTokens, totalCost, isCostEstimate,
-  showFileAttention, showTranscript, showCostOverlay, showTimeline, showHorizon, showWormholeLog, isMuted,
-  onTogglePanel, onToggleTimeline, onToggleHorizon, onToggleWormholeLog, onToggleMute,
+  showFileAttention, showTranscript, showCostOverlay, showTimeline, showHorizon, showSky, needsYou, showWormholeLog, isMuted,
+  onTogglePanel, onToggleTimeline, onToggleHorizon, onToggleSky, onToggleWormholeLog, onToggleMute,
 }: TopBarProps) {
   return (
     <div className="absolute top-3 left-3 right-3 flex items-center gap-4 font-mono text-[10px]" style={{ zIndex: Z.topBar }}>
+      <ToggleButton
+        active={showSky || needsYou > 0}
+        onClick={onToggleSky}
+        activeColor={needsYou > 0 ? { bg: COLORS.skyActiveBg, text: COLORS.skyNeeds } : undefined}
+        style={{ flexShrink: 0 }}
+      >
+        ✦ Sky{needsYou > 0 ? ` · ${needsYou} need${needsYou === 1 ? 's' : ''} you` : ''}
+      </ToggleButton>
+
       {/* Session tabs — scrollable, takes available space */}
-      {sessions.length > 1 && (
+      {sessions.length > 1 && !showSky && (
         <div className="min-w-0 flex-shrink overflow-x-auto scrollbar-hide">
           <SessionTabs
             sessions={sessions}
@@ -110,6 +124,7 @@ export const TopBar = memo(function TopBar({
 
       {/* Right-side info/controls */}
       <div className="flex items-center gap-4 flex-shrink-0" style={{ color: COLORS.textMuted }}>
+        {!showSky && <>
         <span>{agentCount} agents</span>
         <span>
           {formatTokens(totalTokens)} tokens
@@ -151,6 +166,7 @@ export const TopBar = memo(function TopBar({
         >
           ⟲ Wormhole
         </ToggleButton>
+        </>}
         <ToggleButton active={!isMuted} onClick={onToggleMute} style={{ border: `1px solid ${COLORS.toggleBorder}` }}>
           {isMuted ? <MutedIcon /> : <UnmutedIcon />}
         </ToggleButton>

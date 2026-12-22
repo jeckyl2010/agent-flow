@@ -48,6 +48,16 @@ function noteSessionSource(line: Record<string, unknown>, session: WatchedSessio
   if (!session.cwd && typeof line.cwd === 'string') session.cwd = line.cwd
 }
 
+function titleOf(text: string): string {
+  // A slash command is recorded in tags: its name and what followed it, as it was typed
+  const command = /<command-name>(.*?)<\/command-name>/s.exec(text)?.[1].trim()
+  if (command) {
+    const args = /<command-args>(.*?)<\/command-args>/s.exec(text)?.[1] ?? ''
+    return titleOf(`${command} ${args.trim()}`)
+  }
+  return text.split('\n')[0].trim().slice(0, PREVIEW_MAX)
+}
+
 /** Type guard: check if a value is a non-null object */
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object'
@@ -944,7 +954,8 @@ export class TranscriptParser {
       if (entry.type !== 'user') continue
       const text = this.extractUserMessageText(entry)
       if (text) {
-        session.label = this.truncateLabel(text)
+        session.label = this.truncateLabel(titleOf(text))
+        session.title = titleOf(text)
         session.labelSet = true
         return
       }
@@ -990,7 +1001,8 @@ export class TranscriptParser {
     if (entry.type !== 'user') return
     const text = this.extractUserMessageText(entry)
     if (!text) return
-    session.label = this.truncateLabel(text)
+    session.label = this.truncateLabel(titleOf(text))
+    session.title = titleOf(text)
     session.labelSet = true
     this.delegate.fireSessionLifecycle({ type: 'updated', sessionId, label: session.label })
   }

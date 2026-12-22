@@ -36,6 +36,8 @@ export interface AgentEvent {
   type: AgentEventType
   payload: Record<string, unknown>
   sessionId?: string
+  /** When it happened, ms since 1970, as the relay stamps it: `time` counts from each session's start */
+  at?: number
 }
 
 export interface SessionInfo {
@@ -44,6 +46,11 @@ export interface SessionInfo {
   status: 'active' | 'completed'
   startTime: number
   lastActivityTime: number
+  /** What it was asked first, longer than the label */
+  title?: string
+  /** The folder it runs in, and the project that folder belongs to */
+  cwd?: string
+  project?: string
 }
 
 export interface SessionLifecycleEvent {
@@ -229,6 +236,8 @@ export interface WatchedSession {
   subagentsDir: string | null
   label: string
   labelSet: boolean
+  /** Its first message's first line, where the label holds only its start */
+  title?: string
   model: string | null
   /** Maps agent names to their last emitted model ID — re-emits on model change */
   modelDetectedAgents: Map<string, string>

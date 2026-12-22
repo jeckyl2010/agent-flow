@@ -181,6 +181,15 @@ export const COLORS = {
   wormholeGlow: '#8f7bff',
   wormholeActiveBg: 'rgba(143, 123, 255, 0.14)',
 
+  // Session sky — what a session wants from you, by star color; two sessions on one file; its button
+  skyNeeds: '#ffaa33',
+  skyMaybe: '#c9a878',
+  skyDone: '#66ffaa',
+  skyWorking: '#66ccff',
+  skyIdle: '#7484a8',
+  skyClash: '#ff6680',
+  skyActiveBg: 'rgba(255, 170, 51, 0.14)',
+
   // Canvas drawing — cost panel bar fills
   barFillMain: 'rgba(102, 204, 255, 0.15)',
   barFillSub: 'rgba(204, 136, 255, 0.15)',

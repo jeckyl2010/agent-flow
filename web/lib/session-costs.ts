@@ -12,6 +12,9 @@ export interface CostFigure {
   isExact: boolean
 }
 
+/** What an agent's cost is read from */
+export type CostedAgent = Pick<Agent, 'id' | 'isMain' | 'tokensUsed' | 'model' | 'spend' | 'sessionCostUsd'>
+
 export interface SessionCosts {
   byAgent: Map<string, CostFigure>
   total: CostFigure
@@ -25,9 +28,9 @@ export interface SessionCosts {
  * reported its cost (as /cost totals it, every request of the session); the main agent's share
  * is then that total less its subagents', exact when all of theirs are.
  */
-export function sessionCosts(agents: Map<string, Agent>): SessionCosts {
+export function sessionCosts(agents: ReadonlyMap<string, CostedAgent>): SessionCosts {
   const byAgent = new Map<string, CostFigure>()
-  let main: Agent | undefined
+  let main: CostedAgent | undefined
   let subTotal = 0
   let subsExact = true
   for (const [id, a] of agents) {

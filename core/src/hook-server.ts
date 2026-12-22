@@ -499,6 +499,8 @@ export class HookServer implements TypedDisposable {
     const agentName = this.resolveAgentName(payload)
     const toolName = payload.tool_name || 'unknown'
     const args = summarizeInput(toolName, payload.tool_input)
+    // Whole, where `args` shortens it: two sessions at work on one file are told by it
+    const filePath = extractFilePath(payload.tool_input)
 
     // If this is the first event and no session start was received, auto-spawn
     if (!this.sessionState.has(payload.session_id)) {
@@ -513,6 +515,7 @@ export class HookServer implements TypedDisposable {
         tool: toolName,
         args,
         preview: `${toolName}: ${args}`.slice(0, PREVIEW_MAX),
+        ...(filePath ? { filePath } : {}),
         ...scriptFields(payload),
       },
     }, payload.session_id)

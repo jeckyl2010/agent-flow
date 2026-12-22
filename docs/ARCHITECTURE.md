@@ -45,6 +45,12 @@ web app knows nothing about where an event came from.
   (agents, edges, tool calls, timelines, compactions), and `use-agent-simulation.ts` animates it:
   the canvas reads a frame ref at 60 fps, while panels re-render only when the state changes.
   Demo mode plays `web/lib/mock-scenario.ts` through the same path.
+- **The sky** shows every session, so it doesn't play them: `web/lib/session-sky.ts` folds the same
+  events into a small summary per session, in place as they arrive (`use-relay-bridge.ts`).
+  `sky-layout.ts` places the stars, on true circles: they make room for each other only by sliding
+  along them. `sky-scene.ts` moves them and writes the words, and `sky-gl.ts` draws their light in
+  WebGL 2 (plain discs without it), at 30 fps, or 60 while something flies. Only the session you fly into runs
+  through the simulation.
 
 ## Which source is believed
 
@@ -69,6 +75,27 @@ transcripts. It sends it at once and nothing after it, and the host marks the se
 restart comes back as a resume of the same session. For those it reports, the host drops the command hooks' payloads, `transcript-parser.ts`, `subagent-watcher.ts` and `permission-detection.ts` stop
 inferring, and the transcript only fills in the context's breakdown. A session without the mod
 keeps working on hooks and transcripts alone.
+
+## Following every session
+
+The relay follows every project unless it is given a folder. Its discovery file then names the home
+folder, which any relay started for a folder inside it beats, as the most specific one gets a
+session's hooks.
+
+- **History.** `scripts/event-history.ts` keeps each session's events, hooks' and transcripts'
+  alike, and a page gets all of them when it connects. Each is stamped with when it happened
+  (`at`), always later than the one before it in its session: a page that reconnects drops what it
+  has by that. Past 5000 events the oldest go, except those that say which agents there are.
+- **A transcript found later** is stamped with when it was last written, not with now, so a session
+  that has been quiet for half an hour looks it. `scripts/catch-up.ts` tells from its last entry
+  whether the turn had ended, or stopped at a question.
+- **Whether a session needs you** (`session-sky.ts`): a permission request, a question
+  (`AskUserQuestion`, `ExitPlanMode`) or the engine's `waiting` does, until its own call ends or its
+  agent moves on. It outlasts the relay's five quiet minutes (`agent_complete` with `inactive`). A
+  wait guessed from a quiet tool is shown as a maybe and never pulled to the middle.
+- **A session's project** (`core/src/project.ts`) is the repository its folder is in, the main one
+  for a worktree. Two sessions clash when both changed the same full path within half an hour, so
+  worktrees of one repository don't.
 
 ## How each part is worked out
 

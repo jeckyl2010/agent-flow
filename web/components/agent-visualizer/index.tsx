@@ -26,6 +26,7 @@ import { sessionCosts } from "@/lib/session-costs"
 import { chosenGrid, sessionImpacts } from "@/lib/eco-impact"
 import { EcoMoons } from "./eco-moons"
 import { TimeHorizonView } from "./time-horizon-view"
+import { SkyView } from "./sky-view"
 import { WormholeLog } from "./wormhole-log"
 import { useAudioEffects } from "@/hooks/use-audio-effects"
 
@@ -76,9 +77,14 @@ export function AgentVisualizer() {
   const [showHorizon, setShowHorizon] = useState(false)
   const [showWormholeLog, setShowWormholeLog] = useState(false)
   const closeHorizon = useCallback(() => setShowHorizon(false), [])
+  // Every session at once, where a page following a relay starts; the demo starts in its session
+  const [showSky, setShowSky] = useState(!bridge.useMockData)
+  const closeSky = useCallback(() => setShowSky(false), [])
+  /** A view covers the canvas, and its pop-ups with it */
+  const isCovered = showHorizon || showSky
   // A right-click menu is momentary: the time horizon opening dismisses it, not saves it for later
   const { setContextMenu } = selection
-  useEffect(() => { if (showHorizon) setContextMenu(null) }, [showHorizon, setContextMenu])
+  useEffect(() => { if (isCovered) setContextMenu(null) }, [isCovered, setContextMenu])
 
   // Mutually exclusive panel toggling — opening one closes the others
   const toggleExclusivePanel = useCallback((panel: 'files' | 'transcript' | 'cost') => {
@@ -94,6 +100,7 @@ export function AgentVisualizer() {
   // The demo tours the views in step with its scenario, until the viewer takes over
   useDemoTour(DEMO_TOUR, bridge.useMockData && !isReviewing, currentTime, stop => {
     setShowHorizon(!!stop.horizon)
+    setShowSky(!!stop.sky)
     setShowTimeline(!!stop.timeline)
     setShowWormholeLog(!!stop.wormholeLog)
   })
@@ -124,7 +131,8 @@ export function AgentVisualizer() {
       // Flushing happens HERE (after state swap) to prevent the animation
       // frame from processing events in the wrong simulation context.
       const cached = sessionCacheRef.current.get(bridge.selectedSessionId)
-      if (cached) {
+      // One the relay let go of and took up again starts over
+      if (cached && cached.eventCount <= bridge.getSessionEventCount(bridge.selectedSessionId)) {
         restoreSnapshot(cached.snapshot)
         bridge.flushSessionEvents(bridge.selectedSessionId, cached.eventCount)
       } else {
@@ -207,19 +215,27 @@ export function AgentVisualizer() {
     toggleTranscript: () => toggleExclusivePanel('transcript'),
     toggleTimeline: () => { setShowTimeline(prev => !prev) },
     toggleHorizon: () => { setShowHorizon(prev => !prev) },
+    toggleSky: () => { setShowSky(prev => !prev) },
     toggleWormholeLog: () => { setShowWormholeLog(prev => !prev) },
     toggleHexGrid: () => { setShowHexGrid(prev => !prev) },
     toggleStats: () => { setShowStats(prev => !prev) },
     toggleCostOverlay: () => toggleExclusivePanel('cost'),
     zoomToFit: () => { setZoomToFitTrigger(n => n + 1) },
-    clearSelection: () => { selection.clearAllSelections() },
+    // Closes what is open; with nothing open, out to the sky. The horizon closes itself
+    leaveSession: () => {
+      const isBusy = showHorizon || showTranscript || selection.contextMenu
+        || selection.selectedAgentId || selection.selectedToolCallId || selection.selectedDiscoveryId
+      selection.clearAllSelections()
+      setShowTranscript(false)
+      if (!isBusy) setShowSky(true)
+    },
     deselectAgent: () => { selection.clearAgent() },
-    closeTranscript: () => { setShowTranscript(false) },
     toggleMute: handleToggleMute,
     // Speed is for reviewing: live runs in real time
     setSpeed: (s: number) => { if (isReviewing) setSpeed(s) },
     selectedAgentId: selection.selectedAgentId,
-  }), [handlePlayPause, selection.clearAllSelections, selection.clearAgent, selection.selectedAgentId, setSpeed, isReviewing, handleToggleMute, toggleExclusivePanel])
+    isSkyOpen: showSky,
+  }), [showSky, showHorizon, showTranscript, selection.contextMenu, selection.selectedToolCallId, selection.selectedDiscoveryId, handlePlayPause, selection.clearAllSelections, selection.clearAgent, selection.selectedAgentId, setSpeed, isReviewing, handleToggleMute, toggleExclusivePanel])
 
   useKeyboardShortcuts(keyboardActions)
 
@@ -275,7 +291,11 @@ export function AgentVisualizer() {
     }
   }, [bridge])
 
-  const isEmpty = agents.size === 0 && !bridge.useMockData
+  // In the demo every star is the same session: the one the canvas plays
+  const { useMockData, selectSession } = bridge
+  const enterSession = useCallback((id: string) => { if (!useMockData) selectSession(id) }, [useMockData, selectSession])
+
+  const isEmpty = agents.size === 0 && !bridge.useMockData && !showSky
 
   return (
     <div className="h-screen w-screen relative overflow-hidden" style={{ background: COLORS.void }} data-horizon-open={showHorizon || undefined}>
@@ -307,23 +327,28 @@ export function AgentVisualizer() {
         onDiscoveryClick={selection.handleDiscoveryClick}
         selectedDiscoveryId={selection.selectedDiscoveryId}
         showCostOverlay={showCostOverlay}
-        paused={showHorizon}
+        paused={isCovered}
       />
+
+      {/* The sky: every session at once */}
+      {showSky && (
+        <SkyView sessions={bridge.sky} selectedSessionId={bridge.selectedSessionId} onSelect={enterSession} onLand={closeSky} />
+      )}
 
       {/* Environmental footprint: down the top right, beside any open right-hand panel; flying
           into a row over the time horizon when it opens */}
-      <EcoMoons
+      {!showSky && <EcoMoons
         impacts={ecoImpacts}
         layout={showHorizon ? 'row' : 'column'}
         rightInset={showFileAttention ? FILE_PANEL_WIDTH + 12 : showTranscript ? CARD.transcript.width + 12 : showCostOverlay ? COST_PANEL.width + COST_PANEL.xMargin : 0}
-      />
+      />}
 
       {/* Time horizon: where the session's time went, a second view over the canvas */}
-      {showHorizon && <TimeHorizonView events={eventLog} agents={agents} currentTime={currentTime} onClose={closeHorizon} />}
+      {showHorizon && !showSky && <TimeHorizonView events={eventLog} agents={agents} currentTime={currentTime} onClose={closeHorizon} />}
 
       {/* Wormhole log: the context's compactions, and how far it is from the next */}
       <WormholeLog
-        visible={showWormholeLog && !showHorizon}
+        visible={showWormholeLog && !isCovered}
         agents={agents}
         events={eventLog}
         currentTime={currentTime}
@@ -331,18 +356,18 @@ export function AgentVisualizer() {
       />
 
       {/* Message feed panel (top-left) */}
-      <MessageFeedPanel
+      {!showSky && <MessageFeedPanel
         conversations={conversations}
         agents={agents}
         onAgentClick={selection.handleAgentClick}
         selectedAgentId={selection.selectedAgentId}
-      />
+      />}
 
       {/* The main view's pop-ups sit above the time horizon's layer: hidden while it's open, and
           back with the selection kept when it closes */}
 
       {/* Agent detail card (floating, tethered to node) */}
-      {!showHorizon && selectedAgent && selection.selectedAgentWorldPos && (
+      {!isCovered && selectedAgent && selection.selectedAgentWorldPos && (
         <div {...stopPropagationHandlers}>
           <AgentDetailCard
             agent={selectedAgent}
@@ -352,7 +377,7 @@ export function AgentVisualizer() {
       )}
 
       {/* Tool call detail popup */}
-      {!showHorizon && selection.selectedToolData && selection.selectedToolScreenPos && (
+      {!isCovered && selection.selectedToolData && selection.selectedToolScreenPos && (
         <div {...stopPropagationHandlers}>
           <ToolDetailPopup
             tool={selection.selectedToolData}
@@ -363,7 +388,7 @@ export function AgentVisualizer() {
       )}
 
       {/* Discovery detail popup */}
-      {!showHorizon && selection.selectedDiscoveryData && selection.selectedDiscoveryScreenPos && (
+      {!isCovered && selection.selectedDiscoveryData && selection.selectedDiscoveryScreenPos && (
         <div {...stopPropagationHandlers}>
           <DiscoveryDetailPopup
             discovery={selection.selectedDiscoveryData}
@@ -375,7 +400,7 @@ export function AgentVisualizer() {
 
       {/* Chat panel (bottom-right, shown when agent selected) */}
       <AgentChatPanel
-        visible={!!selectedAgent && !showHorizon}
+        visible={!!selectedAgent && !isCovered}
         agentName={selectedAgent?.name ?? ''}
         agentState={selectedAgent?.state ?? 'idle'}
         conversation={selectedConversation}
@@ -384,7 +409,7 @@ export function AgentVisualizer() {
       />
 
       {/* Context menu */}
-      {!showHorizon && selection.contextMenu && (
+      {!isCovered && selection.contextMenu && (
         <GlassContextMenu
           position={selection.contextMenu}
           items={contextMenuItems}
@@ -393,7 +418,7 @@ export function AgentVisualizer() {
       )}
 
       {/* Floating control strip */}
-      <ControlBar
+      {!showSky && <ControlBar
         isPlaying={isPlaying}
         speed={speed}
         currentTime={currentTime}
@@ -417,18 +442,18 @@ export function AgentVisualizer() {
         eventCount={timelineEvents.length}
         onEnterReview={handleEnterReview}
         onResumeLive={handleResumeLive}
-      />
+      />}
 
       {/* File attention panel (slide-in from right) */}
       <FileAttentionPanel
-        visible={showFileAttention}
+        visible={showFileAttention && !showSky}
         fileAttention={fileAttention}
         onClose={() => setShowFileAttention(false)}
       />
 
       {/* Session transcript panel (slide-in from right) */}
       <SessionTranscriptPanel
-        visible={showTranscript}
+        visible={showTranscript && !showSky}
         conversation={sessionConversation}
         runtime={sessionRuntime}
         onClose={() => setShowTranscript(false)}
@@ -436,7 +461,7 @@ export function AgentVisualizer() {
 
       {/* Timeline panel (slide-in from bottom) */}
       <TimelinePanel
-        visible={showTimeline}
+        visible={showTimeline && !showSky}
         timelineEntries={timelineEntries}
         currentTime={currentTime}
         onClose={() => setShowTimeline(false)}
@@ -458,11 +483,14 @@ export function AgentVisualizer() {
         showCostOverlay={showCostOverlay}
         showTimeline={showTimeline}
         showHorizon={showHorizon}
+        showSky={showSky}
+        needsYou={bridge.needsYou}
         showWormholeLog={showWormholeLog}
         isMuted={isMuted}
         onTogglePanel={toggleExclusivePanel}
         onToggleTimeline={() => setShowTimeline(prev => !prev)}
         onToggleHorizon={() => setShowHorizon(prev => !prev)}
+        onToggleSky={() => setShowSky(prev => !prev)}
         onToggleWormholeLog={() => setShowWormholeLog(prev => !prev)}
         onToggleMute={handleToggleMute}
       />

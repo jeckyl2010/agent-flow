@@ -7,7 +7,7 @@
  *   3. Serves the visualizer UI and streams events via SSE
  *   4. Opens the browser automatically
  *
- * Usage: npx @agent-flow/app [--port <number>] [--no-open]
+ * Usage: npx @agent-flow/app [--port <number>] [--folder <path>] [--no-open]
  */
 import { parseArgs } from './args'
 import { ensureSetup } from '../../scripts/setup'
@@ -24,6 +24,6 @@ ensureSetup()
 startServer({
   port: args.port,
   openBrowser: args.open,
-  workspace: process.cwd(),
+  workspace: args.folder,
   verbose: args.verbose,
 })

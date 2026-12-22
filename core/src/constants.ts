@@ -10,6 +10,10 @@
  *  so this needs to be generous to avoid false "completed" state. */
 export const INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000 // 5 minutes
 
+/** How long a session stays listed after its last activity before the relay lets go of it (ms).
+ *  Longer than ACTIVE_SESSION_AGE_S, or the next scan would take it up again */
+export const RETIRE_SESSION_MS = 2 * 60 * 60 * 1000 // 2 hours
+
 /** Interval between active-session directory scans (ms) */
 export const SCAN_INTERVAL_MS = 1000
 
@@ -28,7 +32,7 @@ export const PERMISSION_DETECT_MS = 5000
  *  refresh their mtime and are picked up by the next scan tick
  *  (SCAN_INTERVAL_MS). A user resuming a long-idle session should see it
  *  attach within ~1s of their next message. */
-export const ACTIVE_SESSION_AGE_S = 10 * 60 // 10 minutes
+export const ACTIVE_SESSION_AGE_S = 60 * 60 // 1 hour
 
 /** Default SSE relay port (used by the dev relay, the standalone app and the web dev server) */
 export const DEFAULT_RELAY_PORT = 3001
