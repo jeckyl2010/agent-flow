@@ -1,12 +1,12 @@
 /**
- * Static file server for the pre-built webview assets.
- * Serves index.html, index.js, and index.css from app/dist/webview/.
+ * Static file server for the pre-built web assets.
+ * Serves index.html, index.js, and index.css from app/dist/web/.
  */
 import * as http from 'http'
 import * as fs from 'fs'
 import * as path from 'path'
 
-const WEBVIEW_DIR = path.join(__dirname, 'webview')
+const WEB_DIR = path.join(__dirname, 'web')
 
 const HTML_SHELL = `<!DOCTYPE html>
 <html lang="en" class="dark">
@@ -38,7 +38,7 @@ export function serveStatic(req: http.IncomingMessage, res: http.ServerResponse)
     return
   }
 
-  // Only serve known asset files from the webview directory
+  // Only serve known asset files from the web directory
   const basename = path.basename(url)
   const ext = path.extname(basename)
   const mime = MIME_TYPES[ext]
@@ -49,10 +49,10 @@ export function serveStatic(req: http.IncomingMessage, res: http.ServerResponse)
     return
   }
 
-  const filePath = path.join(WEBVIEW_DIR, basename)
+  const filePath = path.join(WEB_DIR, basename)
 
   // Prevent path traversal
-  if (!filePath.startsWith(WEBVIEW_DIR)) {
+  if (!filePath.startsWith(WEB_DIR)) {
     res.writeHead(403)
     res.end('Forbidden')
     return

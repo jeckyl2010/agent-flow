@@ -1,5 +1,5 @@
 /**
- * Shared constants for the extension.
+ * Shared constants for the relay, the standalone app and the dev server.
  * Centralizes magic numbers and strings scattered across modules.
  */
 
@@ -30,19 +30,7 @@ export const PERMISSION_DETECT_MS = 5000
  *  attach within ~1s of their next message. */
 export const ACTIVE_SESSION_AGE_S = 10 * 60 // 10 minutes
 
-/** Duration of VS Code status bar messages (ms) */
-export const STATUS_MESSAGE_DURATION_MS = 5000
-
-/** Max retries for iframe bridge initialization */
-export const BRIDGE_INIT_MAX_RETRIES = 50
-
-/** Interval between bridge init retries (ms) */
-export const BRIDGE_INIT_RETRY_MS = 100
-
-/** Default dev server port */
-export const DEFAULT_DEV_PORT = 3000
-
-/** Default SSE relay port (used by dev relay, standalone app, and webview build) */
+/** Default SSE relay port (used by the dev relay, the standalone app and the web dev server) */
 export const DEFAULT_RELAY_PORT = 3001
 
 /** Accept CORS requests from any localhost origin during dev — the dev server falls
@@ -57,34 +45,8 @@ export const HOOK_SERVER_NOT_STARTED = -1
 /** Maximum HTTP request body size for hook server (bytes) */
 export const HOOK_MAX_BODY_SIZE = 1024 * 1024 // 1 MB
 
-/** Hook timeout value written to settings.json (seconds) */
-export const HOOK_TIMEOUT_S = 2
-
-/** Safety margin subtracted from hook timeout to guarantee exit before kill (ms) */
-export const HOOK_SAFETY_MARGIN_MS = 500
-
-/** Timeout for HTTP requests in hook forwarding script (ms) */
-export const HOOK_FORWARD_TIMEOUT_MS = 1000
-
 /** Length of workspace hash prefix used in discovery file names */
 export const WORKSPACE_HASH_LENGTH = 16
-
-/** Nonce length for CSP nonce generation */
-export const NONCE_LENGTH = 32
-
-/** Characters used for CSP nonce generation */
-export const NONCE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-
-// ─── Webview Colors ─────────────────────────────────────────────────────────
-
-/** Void background color — matches the web COLORS.void value */
-export const WEBVIEW_BG_COLOR = '#050510'
-
-/** Loading screen text color (dev mode only) */
-export const WEBVIEW_LOADING_TEXT = '#66ccff80'
-
-/** Loading screen dim text color (dev mode only) */
-export const WEBVIEW_LOADING_TEXT_DIM = '#66ccff40'
 
 // ─── Text Truncation Limits ──────────────────────────────────────────────────
 
@@ -97,7 +59,7 @@ export const ARGS_MAX = 80
 /** Tool result summaries */
 export const RESULT_MAX = 200
 
-/** Message content sent to the webview */
+/** Message content sent to the web app */
 export const MESSAGE_MAX = 2000
 
 /** Session tab label */
@@ -171,9 +133,6 @@ export const HASH_PREFIX_MAX = 200
 
 /** Hook server listen address */
 export const HOOK_SERVER_HOST = '127.0.0.1'
-
-/** URL prefix for hook server on localhost */
-export const HOOK_URL_PREFIX = `http://${HOOK_SERVER_HOST}:`
 
 /** Default agent name for the main orchestrator */
 export const ORCHESTRATOR_NAME = 'orchestrator'

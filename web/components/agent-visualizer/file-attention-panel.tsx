@@ -7,13 +7,12 @@ interface FileAttentionPanelProps {
   visible: boolean
   fileAttention: Map<string, FileAttention>
   onClose: () => void
-  onOpenFile?: (filePath: string) => void
 }
 
 /** Also where the eco moons step aside to, while it's open */
 export const FILE_PANEL_WIDTH = 260
 
-export function FileAttentionPanel({ visible, fileAttention, onClose, onOpenFile }: FileAttentionPanelProps) {
+export function FileAttentionPanel({ visible, fileAttention, onClose }: FileAttentionPanelProps) {
   if (!visible) return null
 
   const files = Array.from(fileAttention.values())
@@ -47,20 +46,16 @@ export function FileAttentionPanel({ visible, fileAttention, onClose, onOpenFile
             const heatColor = heatRatio > 0.7 ? COLORS.error :
               heatRatio > 0.4 ? COLORS.tool :
                 COLORS.holoBase
-            const canOpen = onOpenFile && file.path.startsWith('/')
             const displayPath = truncatePath(file.path)
 
             return (
               <div
                 key={file.path}
-                className={`rounded px-2 py-1.5 transition-colors ${canOpen ? 'hover:brightness-125' : ''}`}
+                className="rounded px-2 py-1.5"
                 style={{
                   background: `rgba(10, 15, 30, 0.5)`,
-                  border: `1px solid ${canOpen ? heatColor + '30' : heatColor + '15'}`,
-                  cursor: canOpen ? 'pointer' : undefined,
+                  border: `1px solid ${heatColor}15`,
                 }}
-                onClick={canOpen ? () => onOpenFile(file.path) : undefined}
-                title={canOpen ? file.path : undefined}
               >
                 {/* Filename */}
                 <div className="flex items-center justify-between">

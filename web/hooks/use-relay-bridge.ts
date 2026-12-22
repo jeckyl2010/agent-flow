@@ -1,23 +1,15 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
-import { vscodeBridge, type ConnectionStatus, type AgentEvent, type SessionInfo } from '@/lib/vscode-bridge'
+import type { RelayMessage, AgentEvent, SessionInfo } from '@/lib/bridge-types'
 import { SimulationEvent } from '@/lib/agent-types'
 
 interface BridgeHookResult {
-  isVSCode: boolean
-  connectionStatus: ConnectionStatus
-  /** Events received from VS Code extension, converted to SimulationEvent format */
+  /** Events received from the relay, converted to SimulationEvent format */
   pendingEvents: readonly SimulationEvent[]
   /** Call after consuming events to clear the queue */
   consumeEvents: () => void
-  /** Whether to show mock data (standalone mode or explicit config) */
+  /** Whether to play the demo session rather than follow a relay */
   useMockData: boolean
-  /** Whether CLAUDE_CODE_DISABLE_1M_CONTEXT=1 is set — caps context window to 200k */
-  disable1MContext: boolean
-  /** CLAUDE_CODE_MAX_CONTEXT_TOKENS, where it's set */
-  maxContextTokens: number | undefined
-  /** Open a file in the VS Code editor */
-  bridgeOpenFile: (filePath: string, line?: number) => void
-  /** Known sessions from the extension */
+  /** Known sessions from the relay */
   sessions: SessionInfo[]
   /** Currently selected session ID */
   selectedSessionId: string | null
@@ -35,22 +27,17 @@ interface BridgeHookResult {
   removeSession: (sessionId: string) => void
 }
 
+/** Set at build time: the demo page plays the mock scenario, every other one follows a relay */
+const IS_DEMO = import.meta.env.AGENT_FLOW_DEMO !== '0'
+
 /**
- * Connects the VS Code bridge to the React app.
- * When running standalone, returns useMockData=true and no events.
- * When inside VS Code, receives events and forwards control commands.
+ * Follows a relay's sessions over SSE, in the standalone app and `pnpm run dev`.
+ * In the demo, returns useMockData=true and no events.
  *
  * Supports multi-session: events are buffered per-session so switching
  * sessions replays the correct event history.
  */
-export function useVSCodeBridge(): BridgeHookResult {
-  const [isVSCode, setIsVSCode] = useState(false)
-  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected')
-  const [useMockData, setUseMockData] = useState(
-    import.meta.env.AGENT_FLOW_DEMO !== '0'
-  )
-  const [disable1MContext, setDisable1MContext] = useState(false)
-  const [maxContextTokens, setMaxContextTokens] = useState<number | undefined>(undefined)
+export function useRelayBridge(): BridgeHookResult {
   const pendingEventsRef = useRef<SimulationEvent[]>([])
   const [, setEventVersion] = useState(0) // trigger re-render on new events
 
@@ -64,54 +51,13 @@ export function useVSCodeBridge(): BridgeHookResult {
   const sessionSwitchPendingRef = useRef(false)
   const [sessionsWithActivity, setSessionsWithActivity] = useState<Set<string>>(new Set())
 
-  // Connect to standalone dev relay server via SSE when not in VS Code
   useEffect(() => {
-    if (typeof window === 'undefined') return
-    const bridge = vscodeBridge
-    if (!bridge) return
-
-    // Skip in VS Code — extension handles events via postMessage
-    if (bridge.isVSCode) return
-
-    // Follow a relay in the desktop app and in `pnpm run dev`, not in the demo
-    if (import.meta.env.AGENT_FLOW_DEMO !== '0') return
-
-    const relayPort = import.meta.env.AGENT_FLOW_RELAY_PORT
-    const es = new EventSource(relayPort ? `http://127.0.0.1:${relayPort}/events` : '/events')
-
-    es.onopen = () => {
-      setConnectionStatus('connected')
-      setUseMockData(false)
-    }
-    es.onmessage = (e) => {
-      try {
-        const data = JSON.parse(e.data)
-        window.postMessage(data, '*')
-      } catch {}
-    }
-    es.onerror = () => {
-      setConnectionStatus('disconnected')
-    }
-
-    return () => {
-      es.close()
-    }
-  }, [])
-
-  useEffect(() => {
-    const bridge = vscodeBridge
-    if (!bridge) { return }
-
-    // Listen for bridge initialization (event-driven, no polling)
-    const unsubInit = bridge.onInit(() => {
-      setIsVSCode(true)
-      setUseMockData(false)
-    })
+    if (IS_DEMO) return
 
     // Listen for events — buffer by session, deliver to pending if session matches.
     // selectedSessionIdRef is updated synchronously (not via React state) so it's
     // always current even before React re-renders.
-    const unsubEvent = bridge.onEvent((event: AgentEvent) => {
+    const receiveEvent = (event: AgentEvent) => {
       const simEvent: SimulationEvent = {
         time: event.time,
         type: event.type as SimulationEvent['type'],
@@ -154,37 +100,15 @@ export function useVSCodeBridge(): BridgeHookResult {
           })
         }
       }
-    })
-
-    const unsubStatus = bridge.onStatus((status) => {
-      setConnectionStatus(status)
-    })
-
-    const unsubConfig = bridge.onConfig((config) => {
-      if (config.showMockData !== undefined) { setUseMockData(config.showMockData) }
-      if (config.disable1MContext !== undefined) { setDisable1MContext(config.disable1MContext) }
-      if (config.maxContextTokens !== undefined) { setMaxContextTokens(config.maxContextTokens) }
-    })
+    }
 
     // Session lifecycle tracking
     // Note: these handlers only update session list + selection state.
     // Event flushing is handled by the consumer (index.tsx effect) to avoid
     // races between auto-flush here and save/restore logic there.
-    const unsubSession = bridge.onSession((type, data) => {
-      if (type === 'reset') {
-        // Panel was reopened — clear all stale state
-        setSessions([])
-        setSelectedSessionId(null)
-        selectedSessionIdRef.current = null
-        pendingEventsRef.current.length = 0
-        sessionEventsRef.current.clear()
-        setSessionsWithActivity(new Set())
-        dismissedSessionsRef.current.clear()
-        setEventVersion(v => v + 1)
-        return
-      }
-      if (type === 'list') {
-        const sessionList = data as SessionInfo[]
+    const receiveSession = (message: Exclude<RelayMessage, { type: 'agent-event' | 'agent-event-batch' }>) => {
+      if (message.type === 'session-list') {
+        const sessionList = message.sessions
         setSessions(sessionList)
         // Auto-select: prefer active sessions, then most recently active.
         // Only set selection — useLayoutEffect handles flushing events.
@@ -201,8 +125,8 @@ export function useVSCodeBridge(): BridgeHookResult {
           selectedSessionIdRef.current = autoId
           setSelectedSessionId(autoId)
         }
-      } else if (type === 'started') {
-        const session = data as SessionInfo
+      } else if (message.type === 'session-started') {
+        const { session } = message
         setSessions(prev => {
           const existing = prev.find(s => s.id === session.id)
           if (existing) {
@@ -220,26 +144,30 @@ export function useVSCodeBridge(): BridgeHookResult {
         pendingEventsRef.current.length = 0
         selectedSessionIdRef.current = session.id
         setSelectedSessionId(session.id)
-      } else if (type === 'updated') {
-        const { sessionId, label } = data as { sessionId: string; label: string }
+      } else if (message.type === 'session-updated') {
+        const { sessionId, label } = message
         setSessions(prev => prev.map(s =>
           s.id === sessionId ? { ...s, label } : s
         ))
-      } else if (type === 'ended') {
-        const sessionId = data as string
+      } else if (message.type === 'session-ended') {
+        const { sessionId } = message
         setSessions(prev => prev.map(s =>
           s.id === sessionId ? { ...s, status: 'completed' as const } : s
         ))
       }
-    })
-
-    return () => {
-      unsubInit()
-      unsubEvent()
-      unsubStatus()
-      unsubConfig()
-      unsubSession()
     }
+
+    const relayPort = import.meta.env.AGENT_FLOW_RELAY_PORT
+    const es = new EventSource(relayPort ? `http://127.0.0.1:${relayPort}/events` : '/events')
+    es.onmessage = (e) => {
+      let message: RelayMessage
+      try { message = JSON.parse(e.data) } catch { return }
+      if (message.type === 'agent-event') receiveEvent(message.event)
+      else if (message.type === 'agent-event-batch') message.events.forEach(receiveEvent)
+      else receiveSession(message)
+    }
+
+    return () => es.close()
   }, [])
 
   const consumeEvents = useCallback(() => {
@@ -296,19 +224,10 @@ export function useVSCodeBridge(): BridgeHookResult {
     })
   }, [])
 
-  const bridgeOpenFile = useCallback((filePath: string, line?: number) => {
-    vscodeBridge?.openFile(filePath, line)
-  }, [])
-
   return {
-    isVSCode,
-    connectionStatus,
     pendingEvents: pendingEventsRef.current,
     consumeEvents,
-    useMockData,
-    disable1MContext,
-    maxContextTokens,
-    bridgeOpenFile,
+    useMockData: IS_DEMO,
     sessions,
     selectedSessionId,
     selectedSessionIdRef,

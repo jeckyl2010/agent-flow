@@ -1,5 +1,4 @@
 import * as http from 'http'
-import * as vscode from 'vscode'
 import { AgentEvent, emitSubagentSpawn, type ModelUsage, type UsageTotals } from './protocol'
 import { addUsage, toModelUsage, totalsPayload } from './transcript-usage'
 import {
@@ -11,6 +10,7 @@ import {
 import { summarizeInput, summarizeResult, extractFilePath, buildDiscovery } from './tool-summarizer'
 import { estimateTokenCost } from './token-estimator'
 import { createLogger } from './logger'
+import { TypedEventEmitter, type TypedDisposable } from './typed-event-emitter'
 import { markModSession, forgetModSession, nameReportedAgent } from './mod-sessions'
 import { permissionWhy } from './permission-why'
 import { endedShellTasks, hookContextWindow, shellBackground } from './background-calls'
@@ -240,13 +240,13 @@ function scriptFields(payload: HookPayload): { toolUseId?: string; script?: stri
   }
 }
 
-export class HookServer implements vscode.Disposable {
+export class HookServer implements TypedDisposable {
   private server: http.Server | null = null
   private port: number
   /** Per-session state — cleaned up on SessionEnd/Stop to prevent unbounded growth */
   private sessionState = new Map<string, SessionHookState>()
 
-  private readonly _onEvent = new vscode.EventEmitter<AgentEvent>()
+  private readonly _onEvent = new TypedEventEmitter<AgentEvent>()
 
   readonly onEvent = this._onEvent.event
 

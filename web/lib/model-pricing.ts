@@ -57,7 +57,7 @@ export const CACHE_WRITE_MULTIPLIER = 1.25
 export const CACHE_WRITE_1H_MULTIPLIER = 2
 
 /** Where Haiku 5.5's long-prompt card starts. The relay keeps the usage of prompts past it apart
- *  (extension/src/protocol.ts LONG_PROMPT_TOKENS), so a card at another length needs it there too */
+ *  (core/src/protocol.ts LONG_PROMPT_TOKENS), so a card at another length needs it there too */
 export const LONG_PROMPT_ABOVE = 100_000
 
 /** The rate card a prompt longer than `above` tokens is billed at */

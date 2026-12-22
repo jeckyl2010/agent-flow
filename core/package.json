@@ -1,0 +1,17 @@
+{
+  "name": "agent-flow-core",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The hook server, transcript parsers and session watchers behind the relay and the standalone app",
+  "license": "Apache-2.0",
+  "scripts": {
+    "lint": "tsc --noEmit",
+    "lint:test": "tsc --noEmit --project tsconfig.test.json",
+    "test": "tsx --test test/**/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}

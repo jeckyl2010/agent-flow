@@ -2,7 +2,7 @@
  * Watches Codex rollout JSONL files at ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
  *
  * Codex writes one JSONL file per session. Each file begins with a session_meta
- * record carrying the cwd, from which we match against the active VS Code
+ * record carrying the cwd, from which we match against the
  * workspace. Discovery scans the past few days of session directories (to catch
  * sessions started near midnight), filters by cwd match and recency, and tails
  * matching files.
@@ -14,7 +14,7 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
-import { AgentEvent, SessionInfo } from './protocol'
+import { AgentEvent, SessionInfo, SessionLifecycleEvent } from './protocol'
 import {
   ACTIVE_SESSION_AGE_S, INACTIVITY_TIMEOUT_MS, ORCHESTRATOR_NAME,
   POLL_FALLBACK_MS, SCAN_INTERVAL_MS, SESSION_ID_DISPLAY,
@@ -24,8 +24,7 @@ import { createLogger } from './logger'
 import {
   CodexRolloutParser, CodexRolloutState, createCodexRolloutState,
 } from './codex-rollout-parser'
-import type { AgentSessionWatcher, SessionLifecycleEvent } from './session-runtime'
-import { TypedEventEmitter } from './typed-event-emitter'
+import { TypedEventEmitter, type TypedDisposable } from './typed-event-emitter'
 
 const log = createLogger('CodexSessionWatcher')
 
@@ -130,7 +129,7 @@ function readSessionCwd(filePath: string): string | null {
 
 // ─── Watcher ───────────────────────────────────────────────────────────────
 
-export class CodexSessionWatcher implements AgentSessionWatcher {
+export class CodexSessionWatcher implements TypedDisposable {
   private dirWatchers = new Map<string, fs.FSWatcher>()
   private sessions = new Map<string, WatchedCodexSession>()
   private workspacePath: string | null = null
@@ -139,29 +138,15 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
   private cwdMismatchWarned = false
 
   private readonly _onEvent = new TypedEventEmitter<AgentEvent>()
-  private readonly _onSessionDetected = new TypedEventEmitter<string>()
   private readonly _onSessionLifecycle = new TypedEventEmitter<SessionLifecycleEvent>()
 
   readonly onEvent = this._onEvent.event
-  readonly onSessionDetected = this._onSessionDetected.event
   readonly onSessionLifecycle = this._onSessionLifecycle.event
 
   /** Workspace path used as a cwd filter — Codex sessions are attached only if
    *  their session_meta.cwd matches this path (or is under it). Pass null/undefined
-   *  to attach to any Codex session (useful when no workspace is open). */
+   *  to attach to any Codex session (useful without a workspace). */
   constructor(private readonly workspace?: string | null) {}
-
-  isActive(): boolean {
-    for (const s of this.sessions.values()) {
-      if (s.sessionDetected && !s.sessionCompleted) return true
-    }
-    return false
-  }
-
-  isSessionActive(sessionId: string): boolean {
-    const s = this.sessions.get(sessionId)
-    return !!s && s.sessionDetected && !s.sessionCompleted
-  }
 
   getActiveSessions(): SessionInfo[] {
     return Array.from(this.sessions.values()).map(s => ({
@@ -171,14 +156,6 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
       startTime: s.sessionStartTime,
       lastActivityTime: s.lastActivityTime,
     }))
-  }
-
-  replaySessionStart(sessionIds?: string[]): void {
-    for (const [id, session] of this.sessions) {
-      if (!session.sessionDetected) continue
-      if (sessionIds && !sessionIds.includes(id)) continue
-      this._onSessionLifecycle.fire({ type: 'started', sessionId: id, label: session.label })
-    }
   }
 
   start(): void {
@@ -255,7 +232,7 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
       log.warn(
         `Found ${skippedByCwd} recent Codex session(s), but none ran in ${this.workspacePath}. ` +
         `Codex sessions are only shown for the current workspace — launch the visualizer from the ` +
-        `directory where Codex runs (or open that folder in VS Code).`,
+        `directory where Codex runs.`,
       )
     }
   }
@@ -270,7 +247,7 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
   }
 
   /** Windows filesystems are case-insensitive and tools disagree on drive-letter
-   *  case (VS Code reports `c:\...`, Codex writes `C:\...`) — compare folded there. */
+   *  case (some shells report `c:\...`, Codex writes `C:\...`) — compare folded there. */
   private pathMatchesWorkspace(p: string): boolean {
     if (!this.workspacePath) return true
     const fold = (s: string) => process.platform === 'win32' ? s.toLowerCase() : s
@@ -322,7 +299,6 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     this.readNewLines(sessionId)
 
     session.sessionDetected = true
-    this._onSessionDetected.fire(sessionId)
     this._onSessionLifecycle.fire({ type: 'started', sessionId, label })
 
     try {
@@ -390,7 +366,6 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     }
     this.sessions.clear()
     this._onEvent.dispose()
-    this._onSessionDetected.dispose()
     this._onSessionLifecycle.dispose()
   }
 }

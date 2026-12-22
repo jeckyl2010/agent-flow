@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Builds the dev relay by bundling scripts/dev-relay.ts with extension source.
- * Aliases the `vscode` module to a minimal shim so extension code runs outside VS Code.
+ * Builds the dev relay by bundling scripts/dev-relay.ts with the code in core/.
  */
 'use strict'
 
@@ -12,11 +11,8 @@ esbuild.buildSync({
   entryPoints: [path.join(__dirname, 'dev-relay.ts')],
   bundle: true,
   platform: 'node',
-  target: 'node18',
+  target: 'node22',
   outfile: path.join(__dirname, '.dev-relay.js'),
-  alias: {
-    'vscode': path.join(__dirname, 'vscode-shim.js'),
-  },
   sourcemap: true,
   logLevel: 'warning',
 })

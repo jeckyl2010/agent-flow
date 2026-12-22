@@ -1,8 +1,8 @@
 import type { EngineInterface, Register, SessionPromptCache, SessionRateLimit, ToolCallInput, ToolCallResult, TurnStepServerToolUse } from 'claude-code'
 
 /**
- * Sends this session's events to a running Agent Flow (VS Code extension, `pnpm run dev` or
- * `npx agent-flow-app`), in the payload shape its hook server already reads from the
+ * Sends this session's events to a running Agent Flow (`pnpm run dev` or the
+ * standalone app), in the payload shape its hook server already reads from the
  * settings.json command hooks, so it needs no new endpoint.
  *
  * What it adds over those hooks: a tool's start and end come from one wrapped call, so they

@@ -21,7 +21,7 @@ import { snapVisualState } from './simulation/snap-visual-state'
 const UI_THROTTLE_MS = 250
 
 export function useAgentSimulation(options: UseAgentSimulationOptions = {}) {
-  const { useMockData = true, externalEvents, onExternalEventsConsumed, sessionFilter, sessionFilterRef: externalFilterRef, disable1MContext = false, maxContextTokens } = options
+  const { useMockData = true, externalEvents, onExternalEventsConsumed, sessionFilter, sessionFilterRef: externalFilterRef } = options
   const internalFilterRef = useRef(sessionFilter)
   internalFilterRef.current = sessionFilter
   const sessionFilterRef = externalFilterRef ?? internalFilterRef
@@ -153,8 +153,8 @@ export function useAgentSimulation(options: UseAgentSimulationOptions = {}) {
   }, [])
 
   const getContextWindowSize = useCallback((modelId?: string): number => {
-    return contextWindowSize(modelId, { disable1MContext, maxContextTokens })
-  }, [disable1MContext, maxContextTokens])
+    return contextWindowSize(modelId)
+  }, [])
 
   const processEventWithContext = useCallback((event: SimulationEvent, prev: SimulationState): SimulationState => {
     const ctx: ProcessEventContext = {

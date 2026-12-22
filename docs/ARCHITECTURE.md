@@ -14,9 +14,9 @@ flowchart LR
   end
   X[Codex rollouts<br/>~/.codex/sessions]
 
-  subgraph host [Host: VS Code extension, or the relay]
+  subgraph host [Host: the relay]
     HS[HookServer<br/>hook-server.ts]
-    SW[SessionWatcher<br/>transcript-parser.ts]
+    SW[Transcripts<br/>transcript-parser.ts]
     CW[CodexSessionWatcher]
   end
 
@@ -31,17 +31,16 @@ flowchart LR
   CW --> W
 ```
 
-Every source is turned into one stream of `AgentEvent`s (`extension/src/protocol.ts`), and the
+Every source is turned into one stream of `AgentEvent`s (`core/src/protocol.ts`), and the
 web app knows nothing about where an event came from.
 
 - **Sources.** Claude Code's hooks run `~/.claude/agent-flow/hook.mjs`, which reads the
   discovery files in `~/.claude/agent-flow/` and posts each payload to the hosts whose workspace
   matches best. The bridge mod posts the same hook-shaped payloads to the same ports. The
   transcripts are tailed from disk, a subagent's from its own `agent-<id>.jsonl`.
-- **Hosts.** The same TypeScript runs in three places: the VS Code extension
-  (`extension/src/extension.ts`, which hands events to the webview by `postMessage`), the dev
-  relay (`scripts/relay.ts`, `pnpm run dev`) and the standalone app (`app/`, the relay plus a
-  static server). The relay and the app stream to the browser over SSE on `127.0.0.1`.
+- **Hosts.** The relay (`scripts/relay.ts`, on the hook server, parsers and watchers in `core/`)
+  runs in two places: the dev relay (`pnpm run dev`) and the standalone app (`app/`, the relay
+  plus a static server). Both stream to the browser over SSE on `127.0.0.1`.
 - **The web app.** `web/hooks/simulation/process-event.ts` folds each event into mutable state
   (agents, edges, tool calls, timelines, compactions), and `use-agent-simulation.ts` animates it:
   the canvas reads a frame ref at 60 fps, while panels re-render only when the state changes.
@@ -219,8 +218,8 @@ never ends one of the model's shell calls.
   the guess back. Before 2.1.345, or before the first hook: from the model's family
   (`context-window.ts`). An ID Claude Code doesn't recognize, such as a gateway's
   `claude-sonnet-latest`, gets 1M, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` sets it for one that
-  starts with `claude-`; `CLAUDE_CODE_DISABLE_1M_CONTEXT` caps every window at 200K. The VS Code
-  extension alone reads both, from the environment or the user's settings.
+  starts with `claude-`; `CLAUDE_CODE_DISABLE_1M_CONTEXT` caps every window at 200K; the
+  guess reads neither.
 - **A subagent's report** without the mod: the SubagentStop hook's `last_assistant_message`, which
   since 2.1.353 holds the report a subagent handed back through a tool (`SubagentHandback`).
 - **What you attached**: the images and documents of a user message, from the transcript's
@@ -273,7 +272,7 @@ Each round goes the same way, on a `contrib/bridge-2-1-<version>` branch:
    (`claude plugin test plugin`).
 3. **The host**: add the fields to `HookPayload` in `hook-server.ts` and pass them into the event's
    payload. If the transcript records the same thing, read it in `transcript-parser.ts` too, for
-   sessions without the mod. Test in `extension/test/`.
+   sessions without the mod. Test in `core/test/`.
 4. **The web**: handle the payload in `web/hooks/simulation/`, add any field to `agent-types.ts`,
    and keep the logic that's worth testing in `web/lib/`, tested from `scripts/*.test.ts`.
 5. **Show it**: add a scene to `mock-scenario.ts`, and a stop to its `DEMO_TOUR` if a view should
@@ -281,8 +280,8 @@ Each round goes the same way, on a `contrib/bridge-2-1-<version>` branch:
 6. **Update this file** so it describes what the code does now. The release that changed it goes
    in the commit message.
 
-Check with `pnpm test`, `cd extension && npm test`, `claude plugin test plugin`, both type-checks
-and `pnpm run build:all`, as CI does.
+Check with `pnpm test`, `pnpm --dir core test`, `claude plugin test plugin`, both type-checks
+and `pnpm run build:app`.
 
 ## Rules that hold everywhere
 

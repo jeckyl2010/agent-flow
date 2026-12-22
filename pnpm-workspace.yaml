@@ -1,5 +1,5 @@
 packages:
-  - extension
+  - core
   - web
 
 # Dependencies' install scripts stay off unless named here. esbuild runs from its prebuilt

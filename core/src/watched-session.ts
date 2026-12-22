@@ -1,8 +1,4 @@
-/**
- * A new session to watch. The extension's watcher and the standalone relay both build sessions;
- * one constructor keeps them from drifting apart (a field added to one and not the other once
- * crashed the relay on its first transcript line).
- */
+/** A new session to watch, with nothing read from its transcript yet. */
 import type { WatchedSession } from './protocol'
 import { SYSTEM_PROMPT_BASE_TOKENS } from './constants'
 

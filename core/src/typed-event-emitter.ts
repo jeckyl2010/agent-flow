@@ -1,10 +1,4 @@
-/**
- * Minimal typed event emitter.
- *
- * Mirrors the surface of vscode.EventEmitter so watchers can be used both
- * inside the VS Code extension host and in the standalone relay (Node-only,
- * no vscode module available).
- */
+/** Minimal typed event emitter, for the hook server and the Codex watcher. */
 
 export interface TypedDisposable {
   dispose(): void
