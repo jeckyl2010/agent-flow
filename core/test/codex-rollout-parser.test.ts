@@ -22,7 +22,7 @@ import type { AgentEvent } from '../src/protocol'
 /** Run the sample fixture through the parser, returning all emitted events
  *  and the final rollout state. */
 function runFixture() {
-  const file = path.join(__dirname, 'fixtures', 'codex-rollout-sample.jsonl')
+  const file = path.join(import.meta.dirname, 'fixtures', 'codex-rollout-sample.jsonl')
   const lines = fs.readFileSync(file, 'utf-8').split('\n')
   const events: AgentEvent[] = []
   const labels: string[] = []

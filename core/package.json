@@ -2,6 +2,7 @@
   "name": "agent-flow-core",
   "version": "0.0.0",
   "private": true,
+  "type": "module",
   "description": "The hook server, transcript parsers and session watchers behind the relay and the standalone app",
   "license": "Apache-2.0",
   "scripts": {
