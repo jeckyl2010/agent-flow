@@ -1,11 +1,5 @@
-import { createContext, useContext } from 'react'
 import { COLORS } from '@/lib/colors'
 import { truncatePath } from '@/lib/utils'
-
-// Context for file-open callback — provided by parent components
-type OpenFileCallback = (filePath: string, line?: number) => void
-const OpenFileContext = createContext<OpenFileCallback | null>(null)
-export const OpenFileProvider = OpenFileContext.Provider
 
 interface ToolContentRendererProps {
   toolName: string
@@ -46,16 +40,10 @@ export function ToolContentRenderer({ toolName, inputData, args, compact = false
 }
 
 function FilePath({ path: filePath }: { path: string }) {
-  const openFile = useContext(OpenFileContext)
   if (!filePath) return null
   const short = truncatePath(filePath)
   return (
-    <div
-      className={`text-[9px] mb-1 truncate ${openFile ? 'hover:underline' : ''}`}
-      style={{ color: openFile ? COLORS.filePathActive : COLORS.filePathInactive, cursor: openFile ? 'pointer' : undefined }}
-      onClick={openFile ? () => openFile(filePath) : undefined}
-      title={openFile ? filePath : undefined}
-    >
+    <div className="text-[9px] mb-1 truncate" style={{ color: COLORS.filePathInactive }}>
       {short}
     </div>
   )

@@ -1,4 +1,4 @@
-import { DEFAULT_RELAY_PORT } from '../../extension/src/constants'
+import { DEFAULT_RELAY_PORT } from '../../core/src/constants'
 
 /** Parse CLI arguments. Keeps it simple — no dependencies. */
 export function parseArgs(argv: string[]) {

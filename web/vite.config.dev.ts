@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite'
 import { baseConfig } from './vite.config.shared.ts'
-import { DEFAULT_RELAY_PORT } from '../extension/src/constants.ts'
+import { DEFAULT_RELAY_PORT } from '../core/src/constants.ts'
 
 /** `pnpm run dev` follows the dev relay (AGENT_FLOW_DEMO=0); `pnpm run dev:demo` plays the demo */
 export default defineConfig({

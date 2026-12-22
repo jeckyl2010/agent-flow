@@ -11,7 +11,7 @@ export interface Flags {
   relayPort?: number
 }
 
-/** What every page built from this source shares: the dev server's, the webview's, the app's */
+/** What every page built from this source shares: the dev server's and the app's */
 export function baseConfig(flags: Flags): UserConfig {
   return {
     plugins: [react(), tailwindcss()],

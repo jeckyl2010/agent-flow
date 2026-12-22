@@ -1,5 +1,5 @@
 /**
- * Structured logger for the extension.
+ * Structured logger for the relay.
  * Wraps console.* with tagged prefixes and consistent formatting.
  * Centralizes all logging so it can be silenced or redirected later.
  */

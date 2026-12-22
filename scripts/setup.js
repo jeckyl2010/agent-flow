@@ -2,10 +2,6 @@
 /**
  * Standalone setup script for Agent Flow.
  *
- * Performs the same hook configuration that the VS Code extension does on
- * activation, so developers can run the webview in dev mode without needing
- * to launch the extension in the debugger first.
- *
  * What it does:
  *   1. Installs the hook forwarding script at ~/.claude/agent-flow/hook.mjs
  *   2. Configures Claude Code hooks in ~/.claude/settings.json
@@ -29,7 +25,7 @@ const HOOK_FORWARD_TIMEOUT_MS = 1000
 const HOOK_COMMAND_MARKER = 'agent-flow/hook.mjs'
 // Hooks from before v4 run hook.js: still ours, and replaced when setup runs
 const LEGACY_HOOK_COMMAND_MARKER = 'agent-flow/hook.js'
-// The Claude Code events Agent Flow listens to. Keep in step with extension/src/hooks-config.ts.
+// The Claude Code events Agent Flow listens to
 const HOOK_EVENTS = [
   'SessionStart', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest',
   'SubagentStart', 'SubagentStop', 'Notification', 'Stop', 'SessionEnd',
@@ -48,13 +44,13 @@ function resolveNodePath() {
   return 'node'
 }
 
-// ─── Hook script content (mirrors extension/src/discovery.ts) ───────────────
+// ─── Hook script content ─────────────────────────────────────────────────
 
 function getHookScriptContent() {
   return `#!/usr/bin/env node
 // Agent Flow hook forwarder v4 — installed by the Agent Flow setup script.
 // Claude Code invokes this as a command hook. It reads a discovery directory to
-// find live extension instances, checks their PIDs, and forwards the event via
+// find live Agent Flow instances, checks their PIDs, and forwards the event via
 // HTTP POST. Dead instances are cleaned up automatically.
 // v4: an ES module, hook.mjs: Node loads it as one whatever package.json lies above it.
 import fs from 'node:fs';

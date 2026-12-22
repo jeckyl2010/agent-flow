@@ -118,7 +118,7 @@ export interface ForceLink extends SimulationLinkDatum<ForceNode> {
 export interface UseAgentSimulationOptions {
   /** If true, use MOCK_SCENARIO for demo playback. Default: true */
   useMockData?: boolean
-  /** External events to process (from VS Code bridge). Consumed each frame. */
+  /** External events to process (from the relay). Consumed each frame. */
   externalEvents?: readonly SimulationEvent[]
   /** Called after external events are consumed */
   onExternalEventsConsumed?: () => void
@@ -126,8 +126,4 @@ export interface UseAgentSimulationOptions {
   sessionFilter?: string | null
   /** Ref updated synchronously when session changes (avoids stale closure in rAF) */
   sessionFilterRef?: React.RefObject<string | null>
-  /** If true, CLAUDE_CODE_DISABLE_1M_CONTEXT is set — cap context window to 200k */
-  disable1MContext?: boolean
-  /** CLAUDE_CODE_MAX_CONTEXT_TOKENS: the window of a `claude-` model ID Claude Code doesn't recognize */
-  maxContextTokens?: number
 }

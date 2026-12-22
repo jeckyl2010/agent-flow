@@ -25,11 +25,11 @@ jobs:
       - name: Root tests (scripts, app)
         run: pnpm test
 
-      - name: Extension tests
-        run: pnpm --dir extension test
+      - name: Core tests
+        run: pnpm --dir core test
 
-      - name: Extension typecheck
-        run: pnpm --filter agent-flow run lint
+      - name: Core typecheck
+        run: pnpm --dir core run lint
 
       - name: Web typecheck
         run: pnpm --dir web exec tsc --noEmit

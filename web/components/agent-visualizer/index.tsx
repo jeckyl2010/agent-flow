@@ -1,6 +1,6 @@
 import { useState, useCallback, useMemo, useEffect, useLayoutEffect, useRef } from "react"
 import { useAgentSimulation } from "@/hooks/use-agent-simulation"
-import { useVSCodeBridge } from "@/hooks/use-vscode-bridge"
+import { useRelayBridge } from "@/hooks/use-relay-bridge"
 import { useSelectionState } from "@/hooks/use-selection-state"
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { AgentCanvas } from "./canvas"
@@ -13,7 +13,6 @@ import { FileAttentionPanel, FILE_PANEL_WIDTH } from "./file-attention-panel"
 import { TimelinePanel } from "./timeline-panel"
 import { AgentChatPanel } from "./chat-panel"
 import { SessionTranscriptPanel } from "./session-transcript-panel"
-import { OpenFileProvider } from "./tool-content-renderer"
 import { stopPropagationHandlers } from "./shared-ui"
 import { TimelineEvent, TIMING, CARD } from "@/lib/agent-types"
 import { COST_PANEL } from "@/lib/canvas-constants"
@@ -31,7 +30,7 @@ import { WormholeLog } from "./wormhole-log"
 import { useAudioEffects } from "@/hooks/use-audio-effects"
 
 export function AgentVisualizer() {
-  const bridge = useVSCodeBridge()
+  const bridge = useRelayBridge()
 
   const {
     frameRef,
@@ -64,8 +63,6 @@ export function AgentVisualizer() {
     // Pass the ref that's updated synchronously in session-started handler,
     // so the animation frame never uses a stale filter value.
     sessionFilterRef: bridge.selectedSessionIdRef,
-    disable1MContext: bridge.disable1MContext,
-    maxContextTokens: bridge.maxContextTokens,
   })
 
   const selection = useSelectionState({ agents, toolCalls, discoveries })
@@ -278,14 +275,9 @@ export function AgentVisualizer() {
     }
   }, [bridge])
 
-  const openFile = useCallback((filePath: string, line?: number) => {
-    bridge.bridgeOpenFile(filePath, line)
-  }, [bridge])
-
   const isEmpty = agents.size === 0 && !bridge.useMockData
 
   return (
-    <OpenFileProvider value={bridge.isVSCode ? openFile : null}>
     <div className="h-screen w-screen relative overflow-hidden" style={{ background: COLORS.void }} data-horizon-open={showHorizon || undefined}>
       {/* Empty state when no demo and no live data */}
       {isEmpty && (
@@ -432,7 +424,6 @@ export function AgentVisualizer() {
         visible={showFileAttention}
         fileAttention={fileAttention}
         onClose={() => setShowFileAttention(false)}
-        onOpenFile={bridge.isVSCode ? openFile : undefined}
       />
 
       {/* Session transcript panel (slide-in from right) */}
@@ -458,8 +449,6 @@ export function AgentVisualizer() {
         sessionsWithActivity={bridge.sessionsWithActivity}
         onSelectSession={bridge.selectSession}
         onCloseSession={handleCloseSession}
-        isVSCode={bridge.isVSCode}
-        connectionStatus={bridge.connectionStatus}
         agentCount={agents.size}
         totalTokens={totalTokens}
         totalCost={totalCost}
@@ -478,6 +467,5 @@ export function AgentVisualizer() {
         onToggleMute={handleToggleMute}
       />
     </div>
-    </OpenFileProvider>
   )
 }

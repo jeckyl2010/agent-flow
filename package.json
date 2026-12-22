@@ -7,17 +7,13 @@
     "dev:relay": "node scripts/build-relay.js && node scripts/.dev-relay.js",
     "dev:demo": "AGENT_FLOW_DEMO=1 pnpm run dev:web",
     "dev:web": "pnpm --filter agent-flow-web run dev",
-    "dev:extension": "pnpm --filter agent-flow run watch",
-    "build:extension": "pnpm --filter agent-flow run build",
-    "build:webview": "pnpm --filter agent-flow-web run build:webview",
-    "build:all": "pnpm run build:webview && pnpm run build:extension",
     "build:app": "node app/build.js",
     "test": "tsx --tsconfig web/tsconfig.json --test \"scripts/**/*.test.ts\" \"app/src/**/*.test.ts\""
   },
   "devDependencies": {
-    "concurrently": "^10.0.6",
+    "concurrently": "^10.1.0",
     "esbuild": "^0.28.2",
-    "tsx": "^4.23.15",
-    "typescript": "7.0.2"
+    "tsx": "^4.23.16",
+    "typescript": "7.1.2"
   }
 }

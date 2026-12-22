@@ -1,6 +1,6 @@
 /**
  * Combined HTTP server: serves the visualizer UI and streams events via SSE.
- * Reuses the extension's hook server, transcript parser, and session watcher.
+ * Runs the relay: core's hook server, transcript parser and session watchers.
  */
 import * as http from 'http'
 import { exec, execFile } from 'child_process'

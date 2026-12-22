@@ -1,8 +1,6 @@
 /**
- * Message protocol between VS Code extension host and webview.
- *
- * Extension → Webview: agent events, state updates, connection status
- * Webview → Extension: user commands (inject, connect/disconnect)
+ * The events and session state the relay works with. The web app keeps its own copy of what
+ * crosses to it (web/lib/bridge-types.ts).
  */
 
 // ─── Agent Event Types (from real agent sessions) ────────────────────────────
@@ -48,36 +46,11 @@ export interface SessionInfo {
   lastActivityTime: number
 }
 
-// ─── Extension → Webview Messages ────────────────────────────────────────────
-
-export type ExtensionToWebviewMessage =
-  | { type: 'connection-status'; status: 'connected' | 'disconnected' | 'watching'; source: string }
-  | { type: 'agent-event'; event: AgentEvent }
-  | { type: 'agent-event-batch'; events: AgentEvent[] }
-  | { type: 'reset'; reason: string }
-  | { type: 'config'; config: Partial<VisualizerConfig> }
-  | { type: 'session-list'; sessions: SessionInfo[] }
-  | { type: 'session-started'; session: SessionInfo }
-  | { type: 'session-ended'; sessionId: string }
-  | { type: 'session-updated'; sessionId: string; label: string }
-
-export interface VisualizerConfig {
-  mode: 'live' | 'replay'
-  autoPlay: boolean
-  showMockData: boolean
-  disable1MContext: boolean
-  /** CLAUDE_CODE_MAX_CONTEXT_TOKENS: the window of a `claude-` model ID Claude Code doesn't recognize */
-  maxContextTokens?: number
+export interface SessionLifecycleEvent {
+  type: 'started' | 'ended' | 'updated'
+  sessionId: string
+  label: string
 }
-
-// ─── Webview → Extension Messages ────────────────────────────────────────────
-
-export type WebviewToExtensionMessage =
-  | { type: 'ready' }
-  | { type: 'request-connect' }
-  | { type: 'request-disconnect' }
-  | { type: 'open-file'; filePath: string; line?: number }
-  | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }
 
 // ─── Transcript Types (from Claude Code JSONL files) ─────────────────────────
 
@@ -299,19 +272,3 @@ export interface CompactionRecord {
   /** When it happened, ISO 8601 */
   at?: string
 }
-
-// ─── Claude Settings Types ──────────────────────────────────────────────────
-
-export interface ClaudeHookDef {
-  type?: string
-  url?: string
-  command?: string
-  timeout?: number
-  /** Command hooks only: Claude Code runs it without waiting for it to finish */
-  async?: boolean
-}
-
-export interface ClaudeHookEntry {
-  hooks?: ClaudeHookDef[]
-}
-

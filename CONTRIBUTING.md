@@ -7,7 +7,7 @@ Thank you for your interest in contributing to Agent Flow! This document provide
 ### Reporting Bugs
 
 - Open an issue describing the bug, including steps to reproduce
-- Include your environment details (OS, VS Code version, Node version)
+- Include your environment details (OS, browser, Node version)
 
 ### Suggesting Features
 

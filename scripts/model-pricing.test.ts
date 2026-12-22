@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { modelPrice, blendedRate, stepCost, totalCost, cacheHitRatio, cachedPromptCost, LONG_PROMPT_ABOVE } from '../web/lib/model-pricing'
-import { LONG_PROMPT_TOKENS } from '../extension/src/protocol'
+import { LONG_PROMPT_TOKENS } from '../core/src/protocol'
 
 const usage = (input: number, output: number, cacheRead = 0, cacheWrite = 0) => ({
   input_tokens: input, output_tokens: output,

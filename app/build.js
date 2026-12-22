@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Builds the standalone web app package:
- *   1. Builds the webview UI via Vite (into app/dist/webview/)
+ *   1. Builds the web UI via Vite (into app/dist/web/)
  *   2. Bundles the app entry via esbuild (into app/dist/app.js)
  */
 'use strict'
@@ -23,8 +23,8 @@ function viteCli() {
 
 console.log('Building Agent Flow app...\n')
 
-// 1. Build the webview UI
-console.log('[1/2] Building webview...')
+// 1. Build the web UI
+console.log('[1/2] Building web UI...')
 execFileSync(process.execPath, [viteCli(), 'build', '--config', 'vite.config.app.ts'], {
   cwd: WEB_DIR,
   stdio: 'inherit',
@@ -36,11 +36,8 @@ esbuild.buildSync({
   entryPoints: [path.join(APP_DIR, 'src', 'app.ts')],
   bundle: true,
   platform: 'node',
-  target: 'node18',
+  target: 'node22',
   outfile: path.join(APP_DIR, 'dist', 'app.js'),
-  alias: {
-    'vscode': path.join(ROOT, 'scripts', 'vscode-shim.js'),
-  },
   banner: {
     js: '#!/usr/bin/env node',
   },

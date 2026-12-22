@@ -47,8 +47,8 @@ and Codex from its rollout files.
 
 ## Run it
 
-The published `npx agent-flow-app` and the Marketplace extension are Simon Patole's original
-builds. For the features here, run it from source:
+The published `npx agent-flow-app` is Simon Patole's original build.
+For the features here, run it from source:
 
 ```bash
 git clone https://github.com/jeckyl2010/agent-flow.git
@@ -63,10 +63,6 @@ the folder you started `pnpm run dev` from and below it: to follow a project, st
 with `pnpm --dir <agent-flow> dev`, or from a parent folder such as `~/Repos` to follow them all.
 `pnpm run dev:demo` plays a
 demo session with a tour of the views, without Claude Code.
-
-For VS Code (or Cursor, Windsurf), build the extension with `pnpm run build:all`, then
-`cd extension && npx @vscode/vsce package`, and install the `.vsix`. **Agent Flow: Open Agent Flow**
-(`Cmd+Alt+A`) opens it, and it sets up the hooks the first time.
 
 ## The bridge mod (recommended)
 
@@ -117,21 +113,18 @@ hooks and transcripts.
 
 | Where | Setting | |
 |---|---|---|
-| VS Code | `agentVisualizer.runtime` | `auto` (both), `claude` or `codex` |
-| VS Code | `agentVisualizer.autoOpen` | open when a session starts |
-| VS Code | `agentVisualizer.eventLogPath` | replay or tail a JSONL event log |
-| Environment | `AGENT_FLOW_RUNTIME` | `claude` or `codex`, for `pnpm run dev` |
+| Environment | `AGENT_FLOW_RUNTIME` | `auto` (both, the default), `claude` or `codex` |
 | Environment | `CODEX_HOME` | a Codex install outside `~/.codex` |
 
 ## Development
 
-Node.js 22+ and pnpm 12. `pnpm run dev:demo` runs the demo, and `pnpm run build:all` builds the
-webview and the extension. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers how it fits
+Node.js 22+ and pnpm 12. `pnpm run dev:demo` runs the demo, and `pnpm run build:app` builds the
+standalone app (`node app/dist/app.js`). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers how it fits
 together and how a new Claude Code release is taken in.
 
 ```bash
 pnpm test                              # web and relay
-cd extension && npm test               # extension
+pnpm --dir core test                   # hook server, parsers and watchers
 claude plugin test plugin              # bridge mod
 ```
 

@@ -8,20 +8,20 @@ import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
 
-import { HookServer } from '../extension/src/hook-server'
-import { AgentEvent, SessionInfo, WatchedSession } from '../extension/src/protocol'
-import { TranscriptParser } from '../extension/src/transcript-parser'
-import { readNewFileLines, foldPathCase } from '../extension/src/fs-utils'
-import { scanSubagentsDir, readSubagentNewLines } from '../extension/src/subagent-watcher'
-import { handlePermissionDetection } from '../extension/src/permission-detection'
-import { CodexSessionWatcher } from '../extension/src/codex-session-watcher'
+import { HookServer } from '../core/src/hook-server'
+import { AgentEvent, SessionInfo, SessionLifecycleEvent, WatchedSession } from '../core/src/protocol'
+import { TranscriptParser } from '../core/src/transcript-parser'
+import { readNewFileLines, foldPathCase } from '../core/src/fs-utils'
+import { scanSubagentsDir, readSubagentNewLines } from '../core/src/subagent-watcher'
+import { handlePermissionDetection } from '../core/src/permission-detection'
+import { CodexSessionWatcher } from '../core/src/codex-session-watcher'
 import {
   INACTIVITY_TIMEOUT_MS, SCAN_INTERVAL_MS, ACTIVE_SESSION_AGE_S, POLL_FALLBACK_MS,
   SESSION_ID_DISPLAY, ORCHESTRATOR_NAME,
   HOOK_SERVER_NOT_STARTED, WORKSPACE_HASH_LENGTH,
-} from '../extension/src/constants'
-import { createWatchedSession } from '../extension/src/watched-session'
-import { setLogLevel } from '../extension/src/logger'
+} from '../core/src/constants'
+import { createWatchedSession } from '../core/src/watched-session'
+import { setLogLevel } from '../core/src/logger'
 
 const MAX_EVENT_BUFFER = 5000
 const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agent-flow')
@@ -72,7 +72,7 @@ function broadcastEvent(event: AgentEvent) {
   broadcast(JSON.stringify({ type: 'agent-event', event }))
 }
 
-function broadcastSessionLifecycle(type: 'started' | 'ended' | 'updated', sessionId: string, label: string) {
+function broadcastSessionLifecycle(type: SessionLifecycleEvent['type'], sessionId: string, label: string) {
   if (type === 'started') {
     broadcast(JSON.stringify({
       type: 'session-started',
@@ -229,7 +229,7 @@ function scanForActiveSessions(workspace: string) {
   const encoded = resolved.replace(/[^a-zA-Z0-9]/g, '-')
 
   const dirsToScan: string[] = []
-  // Case-folded on Windows — VS Code/shells report `c:\...` while Claude Code
+  // Case-folded on Windows — some shells report `c:\...` while Claude Code
   // encodes `C--...`, so exact string matching never found the project dir there.
   const encodedFolded = foldPathCase(encoded)
   try {
@@ -316,9 +316,7 @@ export type RelayRuntimeMode = 'claude' | 'codex' | 'auto'
 export interface RelayOptions {
   workspace: string
   verbose?: boolean
-  /** Which runtimes to watch. Defaults to AGENT_FLOW_RUNTIME env var, or 'auto'.
-   *  Mirrors the extension's `agentVisualizer.runtime` setting so users of the
-   *  dev relay and `npx agent-flow-app` have a way to opt out of one runtime. */
+  /** Which runtimes to watch. Defaults to AGENT_FLOW_RUNTIME env var, or 'auto'. */
   runtime?: RelayRuntimeMode
 }
 
@@ -379,9 +377,6 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
   // ─── Codex runtime ────────────────────────────────────────────────────────
   // Watch Codex rollouts in parallel. No-op if ~/.codex/sessions doesn't
   // exist or no sessions match the current workspace.
-  // We don't subscribe to onSessionDetected — it fires together with the
-  // lifecycle 'started' event in CodexSessionWatcher.attachSession, so
-  // wiring both would double-broadcast session-started to SSE clients.
   let codexWatcher: CodexSessionWatcher | null = null
   if (wantCodex) {
     codexWatcher = new CodexSessionWatcher(workspace)

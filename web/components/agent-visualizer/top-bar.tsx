@@ -3,7 +3,7 @@ import { Z } from "@/lib/agent-types"
 import { COLORS } from "@/lib/colors"
 import { formatTokens } from "@/lib/utils"
 import { SessionTabs } from "./session-tabs"
-import type { SessionInfo, ConnectionStatus } from "@/lib/bridge-types"
+import type { SessionInfo } from "@/lib/bridge-types"
 
 // ─── Mute/Unmute SVG Icons ───────────────────────────────────────────────────
 
@@ -52,25 +52,6 @@ function ToggleButton({ active, onClick, children, style, activeColor }: {
   )
 }
 
-// ─── Connection Status Indicator ────────────────────────────────────────────
-
-function ConnectionIndicator({ status }: { status: ConnectionStatus }) {
-  const color = status === 'watching' ? COLORS.complete
-    : status === 'connected' ? COLORS.idle : COLORS.error
-  const label = status === 'watching' ? 'LIVE'
-    : status === 'connected' ? 'CONNECTED' : 'OFFLINE'
-
-  return (
-    <span className="flex items-center gap-1.5">
-      <span
-        className="w-1.5 h-1.5 rounded-full"
-        style={{ background: color, boxShadow: `0 0 4px ${color}` }}
-      />
-      {label}
-    </span>
-  )
-}
-
 // ─── Top Bar ────────────────────────────────────────────────────────────────
 
 export interface TopBarProps {
@@ -80,9 +61,6 @@ export interface TopBarProps {
   sessionsWithActivity: Set<string>
   onSelectSession: (id: string) => void
   onCloseSession: (id: string) => void
-  // Connection
-  isVSCode: boolean
-  connectionStatus: ConnectionStatus
   // Stats
   agentCount: number
   totalTokens: number
@@ -108,7 +86,6 @@ export interface TopBarProps {
 export const TopBar = memo(function TopBar({
   sessions, selectedSessionId, sessionsWithActivity,
   onSelectSession, onCloseSession,
-  isVSCode, connectionStatus,
   agentCount, totalTokens, totalCost, isCostEstimate,
   showFileAttention, showTranscript, showCostOverlay, showTimeline, showHorizon, showWormholeLog, isMuted,
   onTogglePanel, onToggleTimeline, onToggleHorizon, onToggleWormholeLog, onToggleMute,
@@ -133,7 +110,6 @@ export const TopBar = memo(function TopBar({
 
       {/* Right-side info/controls */}
       <div className="flex items-center gap-4 flex-shrink-0" style={{ color: COLORS.textMuted }}>
-        {isVSCode && <ConnectionIndicator status={connectionStatus} />}
         <span>{agentCount} agents</span>
         <span>
           {formatTokens(totalTokens)} tokens
