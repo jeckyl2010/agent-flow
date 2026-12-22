@@ -499,6 +499,9 @@ export const TIMING = {
   livePulseMs: 1000,
 } as const
 
+/** The share of the way to go in this long, at a pace set as a share per frame of 60 a second */
+export const easeOver = (perFrame: number, seconds: number): number => 1 - (1 - perFrame) ** (seconds * 60)
+
 export const ANIM = {
   inertiaDecay: 0.94,
   inertiaThreshold: 0.5,

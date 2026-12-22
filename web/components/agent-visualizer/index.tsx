@@ -115,34 +115,42 @@ export function AgentVisualizer() {
   // so sessions stay up to date and switching is instant.
   // useLayoutEffect ensures restart happens synchronously before any animation
   // frame can consume and discard events from pendingEventsRef.
-  const sessionCacheRef = useRef<Map<string, { snapshot: ReturnType<typeof saveSnapshot>; eventCount: number }>>(new Map())
-  const prevSelectedRef = useRef<string | null>(null)
+  const sessionCacheRef = useRef<Map<string, { snapshot: ReturnType<typeof saveSnapshot>; eventCount: number; history: ReturnType<typeof bridge.getSessionHistory> }>>(new Map())
+  /** The session on the canvas, and which history of it */
+  const shownRef = useRef<{ id: string; history: ReturnType<typeof bridge.getSessionHistory> } | null>(null)
   useLayoutEffect(() => {
-    if (bridge.selectedSessionId && bridge.selectedSessionId !== prevSelectedRef.current) {
+    const id = bridge.selectedSessionId
+    if (!id) return
+    const history = bridge.getSessionHistory(id)
+    const shown = shownRef.current
+    if (shown?.history !== history) {
       // Save outgoing session state (if any)
-      if (prevSelectedRef.current !== null) {
-        sessionCacheRef.current.set(prevSelectedRef.current, {
+      if (shown && shown.id !== id) {
+        sessionCacheRef.current.set(shown.id, {
           snapshot: saveSnapshot(),
-          eventCount: bridge.getSessionEventCount(prevSelectedRef.current),
+          eventCount: shown.history.length,
+          history: shown.history,
         })
       }
 
       // Restore or cold-start the incoming session, then flush events.
       // Flushing happens HERE (after state swap) to prevent the animation
       // frame from processing events in the wrong simulation context.
-      const cached = sessionCacheRef.current.get(bridge.selectedSessionId)
+      const cached = sessionCacheRef.current.get(id)
       // One the relay let go of and took up again starts over
-      if (cached && cached.eventCount <= bridge.getSessionEventCount(bridge.selectedSessionId)) {
+      if (cached?.history === history) {
         restoreSnapshot(cached.snapshot)
-        bridge.flushSessionEvents(bridge.selectedSessionId, cached.eventCount)
+        bridge.flushSessionEvents(id, cached.eventCount)
       } else {
         restart()
-        bridge.flushSessionEvents(bridge.selectedSessionId)
+        bridge.flushSessionEvents(id)
       }
+      // The camera is where you left it in the last one
+      setZoomToFitTrigger(n => n + 1)
 
-      prevSelectedRef.current = bridge.selectedSessionId
+      shownRef.current = { id, history }
     }
-  }, [bridge.selectedSessionId, restart, bridge.flushSessionEvents, saveSnapshot, restoreSnapshot, bridge.getSessionEventCount])
+  }, [bridge.selectedSessionId, bridge.restarts, bridge.getSessionHistory, restart, bridge.flushSessionEvents, saveSnapshot, restoreSnapshot])
 
   // Timeline events — incremental: only processes new conversation messages
   const timelineCacheRef = useRef<{

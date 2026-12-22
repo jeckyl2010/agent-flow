@@ -45,7 +45,8 @@ export function handlePermissionDetection(
     delegate.emit({
       time: delegate.elapsed(sessionId),
       type: 'agent_idle',
-      payload: { name: agentName },
+      // The guess taken back, not the turn's end
+      payload: { name: agentName, isGuess: true },
     }, sessionId)
   }
 

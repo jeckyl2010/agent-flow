@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useEffect, type MutableRefObject } from 'react'
-import { Agent, ToolCallNode, Discovery, ANIM } from '@/lib/agent-types'
+import { Agent, ToolCallNode, Discovery, ANIM, easeOver } from '@/lib/agent-types'
 import { CAMERA } from '@/lib/canvas-constants'
 import {
   findAgentAt as findAgentAtPure,
@@ -224,12 +224,12 @@ export function useCanvasInteraction({
   }, [drawPropsRef])
 
   /** Call from draw loop to update floaty drag lerp */
-  const updateDragLerp = useCallback((agents: Map<string, Agent>, onAgentDrag: (id: string, x: number, y: number) => void) => {
+  const updateDragLerp = useCallback((agents: Map<string, Agent>, deltaTime: number, onAgentDrag: (id: string, x: number, y: number) => void) => {
     const lerp = dragLerpRef.current
     if (lerp) {
       const agent = agents.get(lerp.agentId)
       if (agent) {
-        const lerpFactor = ANIM.dragLerp
+        const lerpFactor = easeOver(ANIM.dragLerp, deltaTime)
         const nx = agent.x + (lerp.targetX - agent.x) * lerpFactor
         const ny = agent.y + (lerp.targetY - agent.y) * lerpFactor
         onAgentDrag(lerp.agentId, nx, ny)

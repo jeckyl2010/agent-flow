@@ -1,5 +1,5 @@
 import { useRef, useEffect, useCallback, type MutableRefObject } from 'react'
-import { Agent, ToolCallNode, Discovery, ANIM, NODE } from '@/lib/agent-types'
+import { Agent, ToolCallNode, Discovery, ANIM, NODE, easeOver } from '@/lib/agent-types'
 import { BUBBLE_HOLD, BUBBLE_FADE_OUT, BUBBLE_MAX_W, TOOL_CARD_W, TOOL_CARD_H, DISC_BOUNDS_HALF_W, DISC_BOUNDS_HALF_H } from '@/lib/canvas-constants'
 
 /** Extra padding added to agent node radii for auto-fit bounding box */
@@ -186,15 +186,16 @@ export function useCanvasCamera({
   }, [mainCanvasRef])
 
   /** Call from draw loop to update inertia and auto-fit lerp */
-  const updateCamera = useCallback((isDragging: boolean, pauseAutoFit?: boolean) => {
+  const updateCamera = useCallback((isDragging: boolean, deltaTime: number, pauseAutoFit?: boolean) => {
     const transform = transformRef.current
 
     // Pan inertia
     const inertia = panVelocityRef.current
     if (inertia.active) {
-      transformRef.current = { ...transform, x: transform.x + inertia.vx, y: transform.y + inertia.vy }
-      inertia.vx *= ANIM.inertiaDecay
-      inertia.vy *= ANIM.inertiaDecay
+      const frames = deltaTime * 60, decay = ANIM.inertiaDecay ** frames
+      transformRef.current = { ...transform, x: transform.x + inertia.vx * frames, y: transform.y + inertia.vy * frames }
+      inertia.vx *= decay
+      inertia.vy *= decay
       if (Math.abs(inertia.vx) < 0.1 && Math.abs(inertia.vy) < 0.1) {
         inertia.active = false
       }
@@ -209,7 +210,7 @@ export function useCanvasCamera({
     // Smooth lerp toward target
     const target = targetTransformRef.current
     if (target) {
-      const lerpSpeed = ANIM.autoFitLerp
+      const lerpSpeed = easeOver(ANIM.autoFitLerp, deltaTime)
       const t = transformRef.current
       const nx = t.x + (target.x - t.x) * lerpSpeed
       const ny = t.y + (target.y - t.y) * lerpSpeed

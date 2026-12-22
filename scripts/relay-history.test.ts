@@ -23,6 +23,20 @@ test('a long history loses its oldest events, but not the agents they are about'
   assert.equal(trimEvents(Array.from({ length: 9 }, () => event('agent_spawn')), 4).length, 4)
 })
 
+test('a block that streams is kept once, as it last read', () => {
+  const history = createEventHistory()
+  const streamed = (streamId: string, content: string) => history.add({ ...event('message'), payload: { streamId, content } }, 1000)
+  streamed('a', 'Hel'); streamed('a', 'Hello'); streamed('b', 'Bye')
+  assert.deepEqual(history.of('s').map(e => e.payload.content), ['Hello', 'Bye'])
+})
+
+test('a session known from a hook alone is forgotten once nothing comes from it', () => {
+  const history = createEventHistory()
+  for (const id of ['followed', 'ghost', 'new']) history.add(event('message', id), id === 'new' ? 9000 : 1000)
+  history.prune(id => id === 'followed', 5000)
+  assert.deepEqual(['followed', 'ghost', 'new'].map(id => history.of(id).length), [1, 0, 1])
+})
+
 const entry = (type: string, content: unknown, stop_reason?: string) =>
   ({ sessionId: 's', type, message: { role: type, content, stop_reason } }) as unknown as TranscriptEntry
 

@@ -277,12 +277,10 @@ function encodeWorkspace(workspace: string): string {
   return normalizePath(workspace).replace(/[^a-zA-Z0-9]/g, '-')
 }
 
-/** Whether a project directory is the workspace's or one below it: every one is without a workspace */
-function isFollowed(dirName: string, workspace: string | undefined): boolean {
-  if (!workspace) return true
-  // Case-folded on Windows — some shells report `c:\...` while Claude Code
-  // encodes `C--...`, so exact string matching never found the project dir there.
-  const encoded = foldPathCase(encodeWorkspace(workspace))
+/** Whether a project directory is the workspace's (its name, encoded and case-folded) or one below it:
+ *  every one is without a workspace */
+function isFollowed(dirName: string, encoded: string | undefined): boolean {
+  if (!encoded) return true
   const name = foldPathCase(dirName)
   return name === encoded || name.startsWith(encoded + '-')
 }
@@ -290,10 +288,13 @@ function isFollowed(dirName: string, workspace: string | undefined): boolean {
 function scanForActiveSessions(workspace: string | undefined) {
   if (!fs.existsSync(CLAUDE_DIR)) return
 
+  // Case-folded on Windows — some shells report `c:\...` while Claude Code
+  // encodes `C--...`, so exact string matching never found the project dir there.
+  const encoded = workspace && foldPathCase(encodeWorkspace(workspace))
   const dirsToScan: string[] = []
   try {
     for (const dir of fs.readdirSync(CLAUDE_DIR, { withFileTypes: true })) {
-      if (dir.isDirectory() && isFollowed(dir.name, workspace)) dirsToScan.push(path.join(CLAUDE_DIR, dir.name))
+      if (dir.isDirectory() && isFollowed(dir.name, encoded)) dirsToScan.push(path.join(CLAUDE_DIR, dir.name))
     }
   } catch {
     // readdir failed — fall back to the exact-match dir if it exists
@@ -303,16 +304,19 @@ function scanForActiveSessions(workspace: string | undefined) {
 
   for (const dirPath of dirsToScan) {
     try {
-      for (const file of fs.readdirSync(dirPath)) {
+      const files = fs.readdirSync(dirPath)
+      const names = new Set(files)
+      for (const file of files) {
         if (!file.endsWith('.jsonl')) continue
+        const sessionId = path.basename(file, '.jsonl')
+        if (sessions.has(sessionId)) continue
         const filePath = path.join(dirPath, file)
         const stat = fs.statSync(filePath)
-        const sessionId = path.basename(file, '.jsonl')
 
         let newestMtime = stat.mtimeMs
         const subagentsDir = path.join(dirPath, sessionId, 'subagents')
         try {
-          if (fs.existsSync(subagentsDir)) {
+          if (names.has(sessionId) && fs.existsSync(subagentsDir)) {
             for (const subFile of fs.readdirSync(subagentsDir)) {
               if (!subFile.endsWith('.jsonl')) continue
               const subStat = fs.statSync(path.join(subagentsDir, subFile))
@@ -322,7 +326,7 @@ function scanForActiveSessions(workspace: string | undefined) {
         } catch {}
 
         const ageSeconds = (Date.now() - newestMtime) / 1000
-        if (ageSeconds <= ACTIVE_SESSION_AGE_S && !sessions.has(sessionId)) {
+        if (ageSeconds <= ACTIVE_SESSION_AGE_S) {
           watchSession(sessionId, filePath, newestMtime)
         }
       }
@@ -332,6 +336,8 @@ function scanForActiveSessions(workspace: string | undefined) {
   for (const session of [...sessions.values()]) {
     if (Date.now() - session.lastActivityTime > RETIRE_SESSION_MS) retireSession(session)
   }
+  // Known from a hook alone: opened and closed without a prompt, or closed long after it was retired
+  history.prune(id => !!sessionInfo(id), Date.now() - INACTIVITY_TIMEOUT_MS)
 }
 
 // ─── Discovery file ─────────────────────────────────────────────────────────
@@ -472,9 +478,8 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
         sessionList.push(claudeSessionInfo(session))
       }
       if (codexWatcher) sessionList.push(...codexWatcher.getActiveSessions())
-      if (sessionList.length > 0) {
-        sendSSE(res, { type: 'session-list', sessions: sessionList })
-      }
+      // None is news too: a page that reconnects may still show some
+      sendSSE(res, { type: 'session-list', sessions: sessionList })
 
       // Replay every session's history, the most recent active one's first
       const sorted = sessionList.toSorted((a, b) => {

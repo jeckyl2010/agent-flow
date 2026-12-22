@@ -2,7 +2,7 @@
 import type { AgentSpend, ModelOutput } from './agent-types'
 import { stepCost, totalCost, type StepUsage } from './model-pricing'
 
-export type SpendTotals = Omit<AgentSpend, 'lastCacheHit'>
+type SpendTotals = Omit<AgentSpend, 'lastCacheHit'>
 
 /** An agent's spend after a model_step: the relay's totals where it sends them, else the step added */
 export function spendAfter(prev: AgentSpend | undefined, payload: Record<string, unknown>, usage: StepUsage, model?: string): SpendTotals {
