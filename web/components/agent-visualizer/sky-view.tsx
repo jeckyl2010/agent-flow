@@ -7,19 +7,19 @@ import { byUrgency, findClashes, toStar, type Clash, type SkySession, type SkySt
 import { formatCost } from '@/lib/session-costs'
 import { formatDuration } from '@/lib/time-horizon'
 import { truncatePath } from '@/lib/utils'
-import { createSkyScene, STATUS_COLOR, type SkyInput, type SkyScene } from './sky-scene'
+import { createSkyScene, INSET, STATUS_COLOR, type SkyInput, type SkyScene } from './sky-scene'
 
 /** How often the summaries are read again; the canvas moves in between */
 const REFRESH_MS = 500
 /** The relay lets a session go after as long; Codex's stay listed */
 const SHOWN_FOR_MS = 2 * 60 * 60_000
 
-const GROUPS: { label: string; statuses: SkyStatus[] }[] = [
-  { label: 'NEEDS YOU', statuses: ['needs'] },
-  { label: 'YOUR TURN', statuses: ['done'] },
-  { label: 'MAYBE WAITING', statuses: ['maybe'] },
-  { label: 'WORKING', statuses: ['working'] },
-  { label: 'QUIET', statuses: ['idle'] },
+const GROUPS: { label: string; status: SkyStatus }[] = [
+  { label: 'NEEDS YOU', status: 'needs' },
+  { label: 'YOUR TURN', status: 'done' },
+  { label: 'MAYBE WAITING', status: 'maybe' },
+  { label: 'WORKING', status: 'working' },
+  { label: 'QUIET', status: 'idle' },
 ]
 
 interface SkyViewProps {
@@ -39,7 +39,7 @@ export const SkyView = memo(function SkyView({ sessions, selectedSessionId, onSe
   }, [])
 
   const { stars, clashes } = useMemo(() => {
-    const shown = [...sessions.values()].filter(s => s.wait || now - s.lastAt < SHOWN_FOR_MS)
+    const shown = [...sessions.values()].filter(s => s.info && (s.wait || now - s.lastAt < SHOWN_FOR_MS))
     return { stars: shown.map(s => toStar(s, now)).sort(byUrgency), clashes: findClashes(shown, now) }
   }, [sessions, now])
   const [hoverId, setHoverId] = useState<string | undefined>()
@@ -86,33 +86,31 @@ export const SkyView = memo(function SkyView({ sessions, selectedSessionId, onSe
       zIndex: Z.horizon, opacity: isLeaving ? 0 : 1, transition: isLeaving ? 'opacity 0.35s ease-in 0.6s' : undefined,
       background: COLORS.void,
     }}>
-      <div className="absolute inset-0">
-        <canvas ref={lightRef} className="absolute inset-0 w-full h-full" aria-hidden="true" />
-        <canvas
-          ref={wordsRef}
-          className="absolute inset-0 w-full h-full"
-          aria-hidden="true"
-          style={{ cursor: hoverId ? 'pointer' : 'default' }}
-          onMouseMove={e => setHoverId(starUnder(e))}
-          onMouseLeave={() => setHoverId(undefined)}
-          onClick={e => { const id = starUnder(e); if (id) flyInto(id) }}
-        />
-        {stars.length === 0 && (
-          <div className="absolute left-0 bottom-1/4 text-center font-mono pointer-events-none" style={{ right: 316 }}>
-            <div className="text-sm" style={{ color: COLORS.textDim }}>AN EMPTY SKY</div>
-            <div className="mt-2 text-xs" style={{ color: COLORS.textMuted }}>Start a Claude Code or Codex session anywhere, and it lights up here</div>
-          </div>
-        )}
-      </div>
+      <canvas ref={lightRef} className="absolute inset-0 w-full h-full" aria-hidden="true" />
+      <canvas
+        ref={wordsRef}
+        className="absolute inset-0 w-full h-full"
+        aria-hidden="true"
+        style={{ cursor: hoverId ? 'pointer' : 'default' }}
+        onMouseMove={e => setHoverId(starUnder(e))}
+        onMouseLeave={() => setHoverId(undefined)}
+        onClick={e => { const id = starUnder(e); if (id) flyInto(id) }}
+      />
+      {stars.length === 0 && (
+        <div className="absolute left-0 bottom-1/4 text-center font-mono pointer-events-none" style={{ right: INSET.right }}>
+          <div className="text-sm" style={{ color: COLORS.textDim }}>AN EMPTY SKY</div>
+          <div className="mt-2 text-xs" style={{ color: COLORS.textMuted }}>Start a Claude Code or Codex session anywhere, and it lights up here</div>
+        </div>
+      )}
 
       <nav aria-label="Sessions" className="glass-card absolute font-mono overflow-y-auto" style={{ top: 48, right: 16, bottom: 16, width: 292, padding: 14 }}>
         {clashes.map(c => <ClashNote key={`${c.a} ${c.b}`} clash={c} stars={stars} />)}
-        {GROUPS.map(({ label, statuses }) => {
-          const own = stars.filter(s => statuses.includes(s.status))
+        {GROUPS.map(({ label, status }) => {
+          const own = stars.filter(s => s.status === status)
           if (own.length === 0) return null
           return (
             <section key={label} className="mb-4">
-              <h2 className="mb-1 text-[9px] tracking-[0.2em]" style={{ color: STATUS_COLOR[statuses[0]] }}>{label} · {own.length}</h2>
+              <h2 className="mb-1 text-[9px] tracking-[0.2em]" style={{ color: STATUS_COLOR[status] }}>{label} · {own.length}</h2>
               {own.map(s => (
                 <SessionRow key={s.id} star={s} now={now} isHovered={s.id === hoverId} onHover={setHoverId} onOpen={flyInto} />
               ))}

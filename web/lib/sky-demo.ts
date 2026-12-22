@@ -30,7 +30,7 @@ const ask = (at: number, tool: string, message: string): Beat => [at, 'permissio
 
 const WEBHOOKS = '/work/storefront/src/payments/webhooks.ts'
 
-export const DEMO_SESSIONS: DemoSession[] = [
+const DEMO_SESSIONS: DemoSession[] = [
   {
     id: 'demo-payments', title: 'Add Stripe and PayPal as payment providers', project: 'storefront', context: 412_000, every: 46,
     beats: [

@@ -266,8 +266,11 @@ export class CodexSessionWatcher implements TypedDisposable {
     // Build the parser once per session so the delegate closures capture the
     // right session reference and re-emission is stateless on this side.
     const parser = new CodexRolloutParser({
-      // Stamped with when it happened: a rollout first read now may be from an hour ago
-      emit: (event) => this._onEvent.fire({ ...event, sessionId, at: this.sessions.get(sessionId)?.lastActivityTime }),
+      // Stamped with when it happened: a rollout first read now may hold hours
+      emit: (event) => {
+        const s = this.sessions.get(sessionId)
+        this._onEvent.fire({ ...event, sessionId, at: s?.rolloutState.recordedAt ?? s?.lastActivityTime })
+      },
       elapsed: () => {
         const s = this.sessions.get(sessionId)
         return s ? (Date.now() - s.sessionStartTime) / 1000 : 0

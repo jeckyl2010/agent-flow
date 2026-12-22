@@ -19,7 +19,7 @@ import { sessionCosts, type CostFigure } from './session-costs'
  */
 export type SkyStatus = 'needs' | 'done' | 'maybe' | 'working' | 'idle'
 
-export type SkyAgent = Pick<Agent, 'id' | 'isMain' | 'tokensUsed' | 'isTokensMeasured' | 'tokensMax' | 'measuredWindow' | 'model' | 'spend' | 'sessionCostUsd' | 'isBackground' | 'isTeammate'> & {
+type SkyAgent = Pick<Agent, 'id' | 'isMain' | 'tokensUsed' | 'isTokensMeasured' | 'tokensMax' | 'measuredWindow' | 'model' | 'spend' | 'sessionCostUsd' | 'isBackground' | 'isTeammate'> & {
   isBusy: boolean
   /** The call it is on: `Bash: pnpm test` */
   tool?: string
@@ -36,11 +36,10 @@ interface Wait {
 
 export interface SkySession {
   id: string
+  /** As the relay describes it. Without, it isn't shown: known from a hook alone, or closed by you */
   info?: SessionInfo
   agents: Map<string, SkyAgent>
   wait?: Wait
-  /** Agents the relay guessed to be waiting: their next `agent_idle` only takes the guess back */
-  guessed: Set<string>
   turn: 'working' | 'done' | 'idle'
   /** When the turn got there, ms since 1970 */
   turnAt: number
@@ -69,8 +68,11 @@ const str = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
 const num = (v: unknown) => (typeof v === 'number' ? v : undefined)
 
 export function createSkySession(id: string, at: number): SkySession {
-  return { id, agents: new Map(), guessed: new Set(), turn: 'idle', turnAt: at, lastAt: at, energy: 0, edits: new Map() }
+  return { id, agents: new Map(), turn: 'idle', turnAt: at, lastAt: at, energy: 0, edits: new Map() }
 }
+
+/** What it certainly waits on you for, a guess left out */
+export const realWait = (s: SkySession): Wait | undefined => (s.wait && !s.wait.isGuess ? s.wait : undefined)
 
 /** Folds one event into the session it belongs to (in place: there are many, and one reader) */
 export function applySkyEvent(s: SkySession, event: AgentEvent): void {
@@ -121,12 +123,17 @@ export function applySkyEvent(s: SkySession, event: AgentEvent): void {
     case 'agent_complete':
       if (agent?.isMain === false) { endAgent(s, name); return }
       if (p.inactive === true) goQuiet(s, at)
-      else if (p.sessionEnd === true) { goQuiet(s, at); s.wait = undefined }
+      else if (p.sessionEnd === true) {
+        goQuiet(s, at)
+        s.wait = s.note = undefined
+        s.turn = 'idle'
+      }
       else endTurn(s, at)
       return
     case 'agent_idle':
-      if (name && s.guessed.delete(name)) {
-        if (s.wait?.agent === name) s.wait = undefined
+      // Only takes a guessed wait back
+      if (p.isGuess === true) {
+        if (s.wait?.isGuess && s.wait.agent === name) s.wait = undefined
       } else if (agent?.isMain === false) agent.isBusy = false
       else endTurn(s, at)
       return
@@ -139,7 +146,7 @@ export function applySkyEvent(s: SkySession, event: AgentEvent): void {
     case 'session_state':
       if (p.status === 'waiting') {
         // The request itself, where it came first, says more than the engine's `permission prompt`
-        if (!s.wait || s.wait.isGuess) s.wait = { agent: mainAgent(s)?.id ?? '', what: capitalized(str(p.waitingFor) ?? 'input needed'), since: at, isGuess: false }
+        if (!realWait(s)) s.wait = { agent: mainAgent(s)?.id ?? '', what: capitalized(str(p.waitingFor) ?? 'input needed'), since: at, isGuess: false }
         touch(s, at)
       } else {
         s.wait = undefined
@@ -149,13 +156,12 @@ export function applySkyEvent(s: SkySession, event: AgentEvent): void {
 
     case 'permission_requested': {
       const isGuess = p.isGuess === true
-      if (name && isGuess) s.guessed.add(name)
-      if (isGuess && s.wait && !s.wait.isGuess) return
-      const isKnownWait = !isGuess && s.wait && !s.wait.isGuess
+      const known = realWait(s)
+      if (isGuess && known) return
       s.wait = {
         agent: name ?? '', tool: str(p.tool), isGuess,
         what: isGuess ? agent?.tool ?? 'A tool gone quiet' : str(p.message) ?? 'Permission needed',
-        since: isKnownWait ? s.wait!.since : at,
+        since: known?.since ?? at,
       }
       touch(s, at)
       return
@@ -191,7 +197,7 @@ export function applySkyEvent(s: SkySession, event: AgentEvent): void {
       if (!tool) return
       progress(s, agent, at)
       if (agent) agent.tool = str(p.args) ? `${tool}: ${str(p.args)}` : tool
-      if (ASKS[tool] && (!s.wait || s.wait.isGuess)) s.wait = { agent: name ?? '', tool, what: ASKS[tool], since: at, isGuess: false }
+      if (ASKS[tool] && !realWait(s)) s.wait = { agent: name ?? '', tool, what: ASKS[tool], since: at, isGuess: false }
       const path = str(p.filePath) ?? str((p.inputData as Record<string, unknown> | undefined)?.file_path)
       if (path && EDIT_TOOLS.has(tool)) s.edits.set(path, at)
       touch(s, at)
@@ -262,7 +268,7 @@ function endAgent(s: SkySession, name: string | undefined): void {
 
 const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
-export function mainAgent(s: SkySession): SkyAgent | undefined {
+function mainAgent(s: SkySession): SkyAgent | undefined {
   for (const a of s.agents.values()) if (a.isMain) return a
   return undefined
 }

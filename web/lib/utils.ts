@@ -74,6 +74,9 @@ export function modelTagLabel(model: string, effort?: string): string {
   return effort ? `${name} · ${effort.toUpperCase()}` : name
 }
 
+/** Slow, fast, slow: 0 to 1 */
+export const easeInOutCubic = (t: number): number => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2)
+
 /** A small amount of money with the digits that show it: $0.0066, $0.26, $1.40 */
 export function formatUsd(v: number): string {
   return `$${v.toFixed(v < 0.01 ? 4 : v < 1 ? 3 : 2)}`

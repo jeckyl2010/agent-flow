@@ -274,3 +274,15 @@ describe('CodexRolloutParser', () => {
     assert.ok(Number.isFinite(state.contextBreakdown.toolResults))
   })
 })
+
+it('reads each record with the time it was written', () => {
+  const at: (number | undefined)[] = []
+  const state = createCodexRolloutState()
+  const parser = new CodexRolloutParser({ emit: () => { at.push(state.recordedAt) }, elapsed: () => 0, setLabel: () => {} })
+  const message = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }
+  parser.processLine(JSON.stringify({ timestamp: '2026-04-22T12:00:00.000Z', type: 'response_item', payload: message }), state)
+  assert.ok(at.length > 0 && at.every(t => t === Date.parse('2026-04-22T12:00:00.000Z')))
+  at.length = 0
+  parser.processLine(JSON.stringify({ type: 'response_item', payload: { ...message, content: [{ type: 'input_text', text: 'again' }] } }), state)
+  assert.ok(at.every(t => t === undefined))
+})

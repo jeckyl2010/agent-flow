@@ -233,6 +233,10 @@ export function AgentCanvas({
     }
   }, [])
 
+  // So does what moves the camera or changes the view without the pointer: coming back from another
+  // view, another session, full screen. At the calm rate it would get there in steps
+  useEffect(() => { activityRef.current.touch(performance.now()) }, [paused, dimensions, zoomToFitTrigger, selectedAgentId, showStats, showHexGrid, showCostOverlay])
+
   /** How fast the view's own motion runs: all of it while something happens, slowing to a third
    *  once it's calm, and fewer frames only when it has, so the motion never steps */
   const paceRef = useRef(1)
@@ -319,10 +323,10 @@ export function AgentCanvas({
       }
 
       // Camera physics (inertia + auto-fit)
-      updateCamera(isDragging, pauseAutoFit)
+      updateCamera(isDragging, deltaTime, pauseAutoFit)
 
       // Floaty agent drag
-      updateDragLerp(agents, onAgentDrag)
+      updateDragLerp(agents, deltaTime, onAgentDrag)
 
       // Detect state changes → visual effects
       detectStateChanges()

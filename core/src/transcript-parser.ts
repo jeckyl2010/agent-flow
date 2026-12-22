@@ -954,12 +954,16 @@ export class TranscriptParser {
       if (entry.type !== 'user') continue
       const text = this.extractUserMessageText(entry)
       if (text) {
-        session.label = this.truncateLabel(titleOf(text))
-        session.title = titleOf(text)
-        session.labelSet = true
+        this.nameSession(session, text)
         return
       }
     }
+  }
+
+  private nameSession(session: WatchedSession, prompt: string): void {
+    session.title = titleOf(prompt)
+    session.label = this.truncateLabel(session.title)
+    session.labelSet = true
   }
 
   /** Extract text content from a user transcript entry, skipping system-injected tags */
@@ -1001,9 +1005,7 @@ export class TranscriptParser {
     if (entry.type !== 'user') return
     const text = this.extractUserMessageText(entry)
     if (!text) return
-    session.label = this.truncateLabel(titleOf(text))
-    session.title = titleOf(text)
-    session.labelSet = true
+    this.nameSession(session, text)
     this.delegate.fireSessionLifecycle({ type: 'updated', sessionId, label: session.label })
   }
 }

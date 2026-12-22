@@ -4,10 +4,10 @@
  * (sky-gl.ts); its words, and the lines between stars, on a canvas over it.
  */
 import { COLORS } from '@/lib/colors'
-import { alphaHex } from '@/lib/utils'
+import { alphaHex, easeInOutCubic } from '@/lib/utils'
 import { energyNow, type Clash, type SkyStatus, type Star } from '@/lib/session-sky'
 import { hashOf, labelSide, layoutSky, nameAngle, ORBIT, type SkyLayout } from '@/lib/sky-layout'
-import { createSkyGl, rgb, SPRITE, type Rgb, type Sprite } from './sky-gl'
+import { createSkyGl, HOLE, rgb, SPRITE, type Rgb, type Sprite } from './sky-gl'
 
 export const STATUS_COLOR: Record<SkyStatus, string> = {
   needs: COLORS.skyNeeds, maybe: COLORS.skyMaybe, done: COLORS.skyDone, working: COLORS.skyWorking, idle: COLORS.skyIdle,
@@ -26,7 +26,7 @@ const SUN_R: Record<SkyStatus, number> = { needs: 12.5, working: 11, done: 10, m
 const INFALL = 34
 const CLASH_SPARKS = 10
 /** Kept clear of stars, px: the bar along the top, the list down the right */
-const INSET = { top: 40, right: 316, bottom: 8 }
+export const INSET = { top: 40, right: 316, bottom: 8 }
 
 export interface SkyInput { stars: Star[]; clashes: Clash[]; hoverId?: string }
 
@@ -55,7 +55,6 @@ export interface SkyScene {
 }
 
 const mix = (a: number, b: number, t: number) => a + (b - a) * t
-const ease = (t: number) => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2)
 const clip = (text: string, max: number) => (text.length > max ? text.slice(0, max - 1) + '…' : text)
 const hueOf = (project: string) => hashOf(project) * 360
 
@@ -69,7 +68,20 @@ function hsl(hue: number, s: number, l: number): Rgb {
 export function createSkyScene(light: HTMLCanvasElement, words: HTMLCanvasElement, isStill: boolean): SkyScene | undefined {
   const ctx = words.getContext('2d')
   if (!ctx) return undefined
-  const gl = createSkyGl(light)
+  let gl = createSkyGl(light)
+  // The browser can take the GPU away and give it back: plain discs meanwhile
+  const onLost = (e: Event) => {
+    e.preventDefault()
+    gl = undefined
+    // Without its context the canvas is white
+    light.style.visibility = 'hidden'
+  }
+  const onRestored = () => {
+    gl = createSkyGl(light)
+    light.style.visibility = ''
+  }
+  light.addEventListener('webglcontextlost', onLost)
+  light.addEventListener('webglcontextrestored', onRestored)
   const bodies = new Map<string, Body>()
   const nameAt = new Map<string, number>()
   let ripples: Ripple[] = []
@@ -77,6 +89,8 @@ export function createSkyScene(light: HTMLCanvasElement, words: HTMLCanvasElemen
   let lastFrame = 0
   let heat = 0
   let livelyUntil = 0
+  /** The last layout: the stars change twice a second, not every frame */
+  let laid: { stars: Star[]; w: number; h: number; sky: SkyLayout } | undefined
 
   function camera(frame: number, cx: number, cy: number): Camera {
     const still = { zoom: 1, x: cx, y: cy, alpha: 1 }
@@ -84,7 +98,7 @@ export function createSkyScene(light: HTMLCanvasElement, words: HTMLCanvasElemen
     if (!flight || !target) return still
     flight.from ||= frame
     const t = Math.min(1, (frame - flight.from) / FLIGHT_MS)
-    const near = ease(flight.into ? t : 1 - t)
+    const near = easeInOutCubic(flight.into ? t : 1 - t)
     if (t >= 1 && !flight.into) flight = undefined
     const aim = Math.min(1, near * 1.8)
     return { zoom: FLIGHT_ZOOM ** near, x: mix(cx, target.x, aim), y: mix(cy, target.y, aim), alpha: 1 - near ** 5 }
@@ -209,8 +223,9 @@ export function createSkyScene(light: HTMLCanvasElement, words: HTMLCanvasElemen
     c.globalAlpha = alpha
     c.textBaseline = 'middle'
 
-    // A project's sessions, joined as a constellation
-    for (const { project } of sky.sectors) {
+    const [mx, my] = toScreen(...sky.center)
+    // A project's sessions, joined as a constellation, and its name round the rim
+    for (const { project, angle } of sky.sectors) {
       const own = stars.filter(s => s.project === project).map(s => bodies.get(s.id)!)
       c.strokeStyle = `hsla(${hueOf(project)}, 75%, 75%, 0.20)`
       c.lineWidth = 1
@@ -224,29 +239,28 @@ export function createSkyScene(light: HTMLCanvasElement, words: HTMLCanvasElemen
         c.lineTo(...toScreen(mix(b.x, a.x, gap), mix(b.y, a.y, gap)))
         c.stroke()
       }
-    }
-    for (const { project, angle } of sky.sectors) {
-      const count = stars.filter(s => s.project === project).length
-      const [x, y] = toScreen(...sky.center)
-      const name = clip(project.toUpperCase(), 26) + (count > 1 ? `  ${count}` : '')
+      const name = clip(project.toUpperCase(), 26) + (own.length > 1 ? `  ${own.length}` : '')
       const at = nameAngle(angle, name.length * 5.5, sky.radius + 34, sky.center, sky.at.values())
       // It slides there, as the stars do
       const from = nameAt.get(project) ?? at
       const eased = isStill ? at : from + (at - from) * 0.12
       nameAt.set(project, eased)
-      writeRound(c, name, x, y, (sky.radius + 34) * cam.zoom, eased, `hsla(${hueOf(project)}, 80%, 80%, 0.85)`)
+      writeRound(c, name, mx, my, (sky.radius + 34) * cam.zoom, eased, `hsla(${hueOf(project)}, 80%, 80%, 0.85)`)
     }
 
     const waiting = stars.filter(s => s.status === 'needs').length
-    const [mx, my] = toScreen(...sky.center)
-    c.textAlign = 'center'
-    c.fillStyle = COLORS.holoHot
-    c.font = `600 13px ${FONT}`
-    c.fillText('YOU', mx, my - (waiting ? 6 : 0))
+    // Dark and silent, until something waits
     if (waiting) {
-      c.font = `10px ${FONT}`
+      c.textAlign = 'center'
+      c.fillStyle = '#fff1dc'
+      c.font = `200 ${Math.round(sky.radius * 0.1)}px 'SF Pro Display', 'Helvetica Neue', system-ui, sans-serif`
+      c.fillText(String(waiting), mx, my - sky.radius * 0.012)
       c.fillStyle = COLORS.skyNeeds
-      c.fillText(`${waiting} waiting`.slice(0, 10), mx, my + 9)
+      c.font = `500 9px ${FONT}`
+      c.letterSpacing = '2px'
+      // Centered by its letters, not by the space after the last
+      c.fillText('WAITING', mx + 1, my + sky.radius * 0.055)
+      c.letterSpacing = '0px'
     }
 
     for (const clash of clashes) {
@@ -301,13 +315,21 @@ export function createSkyScene(light: HTMLCanvasElement, words: HTMLCanvasElemen
         const d = Math.hypot(b.x - x, b.y + INSET.top - y)
         if (d < nearest) { nearest = d; best = id }
       }
-      return best
+      if (best || !laid) return best
+      // The middle stands for the one that has waited longest: the first, as they are sorted
+      const { sky, stars } = laid
+      const isMiddle = Math.hypot(sky.center[0] - x, sky.center[1] + INSET.top - y) < sky.radius * HOLE
+      return isMiddle ? stars.find(s => s.status === 'needs')?.id : undefined
     },
     fly(id, into, onLand) {
       if (isStill) { onLand?.(); return }
       flight = { id, into, from: 0, onLand }
     },
-    dispose: () => gl?.dispose(),
+    dispose() {
+      light.removeEventListener('webglcontextlost', onLost)
+      light.removeEventListener('webglcontextrestored', onRestored)
+      gl?.dispose()
+    },
 
     draw(input, frame, now, fullW, fullH, dpr) {
       const w = Math.max(320, fullW - INSET.right), h = Math.max(260, fullH - INSET.top - INSET.bottom)
@@ -315,7 +337,8 @@ export function createSkyScene(light: HTMLCanvasElement, words: HTMLCanvasElemen
       lastFrame = frame
       const time = isStill ? 0 : frame / 1000
       const { stars, clashes, hoverId } = input
-      const sky = layoutSky(stars, w, h, now)
+      if (laid?.stars !== stars || laid.w !== w || laid.h !== h) laid = { stars, w, h, sky: layoutSky(stars, w, h, now) }
+      const { sky } = laid
       move(sky, stars, frame, dt)
       heat = mix(heat, stars.some(s => s.status === 'needs') ? 1 : 0, isStill ? 1 : 1 - Math.exp(-dt / 900))
 
@@ -332,10 +355,8 @@ export function createSkyScene(light: HTMLCanvasElement, words: HTMLCanvasElemen
         orbits: [ORBIT.needs, ORBIT.done, ORBIT.working, ORBIT.idle],
       }, sprites)
 
-      if (words.width !== Math.round(fullW * dpr) || words.height !== Math.round(fullH * dpr)) {
-        words.width = Math.round(fullW * dpr)
-        words.height = Math.round(fullH * dpr)
-      }
+      const W = Math.round(fullW * dpr), H = Math.round(fullH * dpr)
+      if (words.width !== W || words.height !== H) { words.width = W; words.height = H }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       ctx.clearRect(0, 0, fullW, fullH)
       if (!gl) drawPlain(ctx, sprites)

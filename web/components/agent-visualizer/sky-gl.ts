@@ -4,6 +4,8 @@
  * (sky-scene.ts) decides what stands where; words are drawn over this on a canvas of their own.
  */
 
+import { rgba } from './gl/painter'
+
 export type Rgb = [number, number, number]
 
 /** What a sprite looks like: the fragment shader's `kind` */
@@ -46,6 +48,8 @@ export interface SkyGl {
   dispose(): void
 }
 
+/** The dark middle's radius, as a share of the sky's */
+export const HOLE = 0.108
 const MAX_SECTORS = 10
 /** The nebula is soft: drawn at this share of the view's size and scaled up */
 const NEBULA_SCALE = 0.5
@@ -184,11 +188,18 @@ void main() {
     c += tone * line * (0.09 + 0.55 * pow(run, 9.0));
   }
 
-  // The middle itself: dark, with a thin bright edge
-  float hole = 0.108 * uRadius;
-  c *= smoothstep(hole - 1.0, hole + 2.0, d);
-  float edge = exp(-pow((d - hole - 1.5) / 1.5, 2.0));
-  c += mix(vec3(0.55, 0.85, 1.0), vec3(1.0, 0.78, 0.42), uHeat) * edge * (0.75 + 0.25 * sin(a * 2.0 - uTime * 0.8));
+  // The middle itself: dark, ringed by light that went round it. The side turning toward you is the
+  // brighter, and a fainter ring lies outside the first
+  float hole = ${HOLE} * uRadius;
+  c *= smoothstep(hole * 0.97, hole * 1.10, d);
+  float side = 0.5 + 0.5 * cos(a - 2.5 - 0.25 * sin(uTime * 0.21));
+  float ring = exp(-pow((d - hole * 1.02) / max(1.1, hole * 0.022), 2.0));
+  float outer = exp(-pow((d - hole * 1.17) / max(0.8, hole * 0.012), 2.0));
+  float glow = exp(-abs(d - hole * 1.02) / (hole * 0.16)) * smoothstep(hole * 0.80, hole * 1.02, d);
+  vec3 rim = mix(vec3(0.50, 0.80, 1.0), vec3(1.0, 0.62, 0.22), uHeat);
+  float pulse = 1.0 + 0.22 * uHeat * sin(uTime * 2.2);
+  c += (mix(rim, vec3(1.0), 0.72) * ring * (0.35 + 2.1 * side * side) + rim * outer * (0.10 + 0.5 * side)
+    + rim * glow * (0.10 + 0.75 * side * side)) * pulse;
 
   vec2 v = px / uSize - 0.5;
   c *= 1.0 - dot(v, v) * 0.75;
@@ -290,9 +301,9 @@ void main() {
   color = c * vColor.a;
 }`
 
-export function rgb(hex: string): Rgb {
-  const n = parseInt(hex.slice(1, 7), 16)
-  return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
+export function rgb(color: string): Rgb {
+  const [r, g, b] = rgba(color)
+  return [r, g, b]
 }
 
 /** The sky's light on this canvas; undefined where WebGL 2 isn't available */

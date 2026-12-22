@@ -13,10 +13,11 @@ Code.
 ## What you see
 
 - **The sky.** Every session on your machine at once, whichever folder it runs in. Each is a sun,
-  and its subagents are moons. You are the black hole in the middle, and the more a session wants
-  from you, the closer it is: one waiting for your answer or permission turns amber and falls
-  towards you, a working one orbits farther out, and a quiet one dims at the rim. Each project keeps its own part of the sky, brightness is activity,
-  and the ring is how full the context is. A red arc joins two sessions that changed the same file
+  and its subagents are moons. The more a session wants from you, the closer it is to
+  the black hole in the middle: one waiting for your answer or permission turns amber and falls
+  towards it, a working one orbits farther out, and a quiet one dims at the rim. The black hole
+  counts those that wait; click it to go to the one that has waited longest. Each project keeps its
+  own part of the sky, brightness is activity, and the ring is how full the context is. A red arc joins two sessions that changed the same file
   in the last half hour. Click a star to fly into its session, and press `Esc` to fly back out.
 - **The canvas.** Each agent is a node, and its subagents, teammates and workflow agents branch
   off it. Tool calls fly out and return, answers stream in, and a heartbeat pulses with each model

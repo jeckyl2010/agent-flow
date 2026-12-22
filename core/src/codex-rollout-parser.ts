@@ -64,6 +64,8 @@ export interface PendingCodexToolCall {
 }
 
 export interface CodexRolloutState {
+  /** When the record being read was written, ms since 1970 */
+  recordedAt?: number
   /** Model id from the most recent turn_context. Authoritative. */
   model: string | null
   /** Cwd from session_meta, updated by turn_context. */
@@ -121,6 +123,7 @@ export interface CodexParserDelegate {
 // ─── Record shapes (structural typing, all fields optional) ────────────────
 
 interface RolloutRecord {
+  timestamp?: string
   type?: string
   payload?: unknown
 }
@@ -272,6 +275,7 @@ export class CodexRolloutParser {
     try { record = JSON.parse(trimmed) as RolloutRecord }
     catch { return /* partial line at file tail; resume on next read */ }
 
+    state.recordedAt = Date.parse(record.timestamp ?? '') || undefined
     this.ensureSpawned(state)
 
     switch (record.type) {

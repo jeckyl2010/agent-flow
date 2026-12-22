@@ -51,8 +51,17 @@ test('a wait for you outlasts the quiet; a session merely gone quiet is idle', (
 test('a guessed wait is a maybe, never over a real one, and its end is not the end of the turn', () => {
   const guess: Beat = [8, 'permission_requested', { isGuess: true }]
   assert.equal(status(play([PROMPT, guess]), 9), 'maybe')
-  assert.equal(status(play([PROMPT, guess, [12, 'agent_idle']]), 13), 'working')
+  assert.equal(status(play([PROMPT, guess, [12, 'agent_idle', { isGuess: true }]]), 13), 'working')
   assert.equal(status(play([PROMPT, [5, 'permission_requested', { tool: 'Bash' }], guess]), 9), 'needs')
+})
+
+test('taking back a guess leaves a real wait alone', () => {
+  const real: Beat[] = [PROMPT, [5, 'permission_requested', { tool: 'Bash' }], [8, 'permission_requested', { isGuess: true }], [12, 'agent_idle', { isGuess: true }]]
+  assert.equal(status(play(real), 13), 'needs')
+})
+
+test('a session you closed is no longer your turn', () => {
+  assert.equal(status(play([PROMPT, [9, 'agent_idle'], [12, 'agent_complete', { sessionEnd: true }]]), 13), 'idle')
 })
 
 test('a question needs you from its tool call alone', () => {

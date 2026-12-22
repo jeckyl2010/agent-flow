@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
 import type { RelayMessage, AgentEvent, SessionInfo } from '@/lib/bridge-types'
 import { SimulationEvent } from '@/lib/agent-types'
-import { applySkyEvent, createSkySession, type SkySession } from '@/lib/session-sky'
+import { applySkyEvent, createSkySession, realWait, type SkySession } from '@/lib/session-sky'
 import { createSkyDemo } from '@/lib/sky-demo'
 
 interface BridgeHookResult {
@@ -19,8 +19,11 @@ interface BridgeHookResult {
   selectSession: (sessionId: string | null) => void
   /** Flush buffered events for a session into pending. Call from useLayoutEffect after state swap. */
   flushSessionEvents: (sessionId: string, fromIndex?: number) => void
-  /** Get the current event count for a session (for save/restore) */
-  getSessionEventCount: (sessionId: string) => number
+  /** A session's events so far (for save/restore): another array once the relay has let go of the
+   *  session and taken it up again */
+  getSessionHistory: (sessionId: string) => readonly SimulationEvent[]
+  /** Changes when the session on screen starts a new history */
+  restarts: number
   /** Ref to the currently selected session ID — updated synchronously, not via React state */
   selectedSessionIdRef: React.RefObject<string | null>
   /** Session IDs that have received events while not selected */
@@ -63,19 +66,65 @@ export function useRelayBridge(): BridgeHookResult {
   const skyRef = useRef<Map<string, SkySession>>(new Map())
   const [needsYou, setNeedsYou] = useState(0)
   const dismissedSessionsRef = useRef<Map<string, SessionInfo>>(new Map())
+  /** When the latest event of each session happened: a reconnected relay replays what we have */
+  const seenUntilRef = useRef<Map<string, number>>(new Map())
+  const [restarts, setRestarts] = useState(0)
+  /** The session on screen, once the relay has let go of it: it stays until you leave it */
+  const releasedRef = useRef<string | null>(null)
+
+  /** Drops a session's history: what comes next is a new one */
+  const forgetEvents = useCallback((sessionId: string) => {
+    if (releasedRef.current === sessionId) releasedRef.current = null
+    seenUntilRef.current.delete(sessionId)
+    sessionEventsRef.current.delete(sessionId)
+  }, [])
+  /** Its events so far, in the array the next ones join */
+  const historyOf = useCallback((sessionId: string): SimulationEvent[] => {
+    const known = sessionEventsRef.current.get(sessionId)
+    if (known) return known
+    const events: SimulationEvent[] = []
+    sessionEventsRef.current.set(sessionId, events)
+    return events
+  }, [])
+  /** Holds events back until the consumer has swapped the simulation and flushes them: one landing
+   *  in between would play in the wrong session */
+  const holdEvents = useCallback(() => {
+    sessionSwitchPendingRef.current = true
+    pendingEventsRef.current.length = 0
+  }, [])
+  const show = useCallback((sessionId: string | null) => {
+    holdEvents()
+    selectedSessionIdRef.current = sessionId
+    setSelectedSessionId(sessionId)
+  }, [holdEvents])
+  const countNeedsYou = useCallback(() => {
+    let count = 0
+    for (const s of skyRef.current.values()) if (s.info && realWait(s)) count++
+    setNeedsYou(count)
+  }, [])
 
   useEffect(() => {
     const sky = skyRef.current
+    const seenUntil = seenUntilRef.current
     const skySession = (id: string, at: number) => {
       const session = sky.get(id) ?? createSkySession(id, at)
       sky.set(id, session)
       return session
     }
     const describe = (info: SessionInfo) => { skySession(info.id, info.lastActivityTime).info = info }
-    const countNeedsYou = () => {
-      let count = 0
-      for (const s of sky.values()) if (s.wait && !s.wait.isGuess) count++
-      setNeedsYou(count)
+    /** The relay no longer follows it. Whether it can go from the page too: the one on screen stays */
+    const release = (id: string): boolean => {
+      sky.delete(id)
+      if (id === selectedSessionIdRef.current) { releasedRef.current = id; return false }
+      forgetEvents(id)
+      return true
+    }
+    /** The relay follows the one on screen again, and sends it from the start */
+    const takeUpAgain = (id: string) => {
+      if (releasedRef.current !== id) return
+      forgetEvents(id)
+      holdEvents()
+      setRestarts(n => n + 1)
     }
 
     if (IS_DEMO) {
@@ -90,9 +139,6 @@ export function useRelayBridge(): BridgeHookResult {
       return () => clearInterval(timer)
     }
 
-    /** When the latest event of each session happened: a reconnected relay replays what we have */
-    const seenUntil = new Map<string, number>()
-
     // Listen for events — buffer by session, deliver to pending if session matches.
     // selectedSessionIdRef is updated synchronously (not via React state) so it's
     // always current even before React re-renders.
@@ -101,7 +147,8 @@ export function useRelayBridge(): BridgeHookResult {
         if (event.at <= (seenUntil.get(event.sessionId) ?? 0)) return
         seenUntil.set(event.sessionId, event.at)
       }
-      if (event.sessionId && !dismissedSessionsRef.current.has(event.sessionId)) {
+      // One you closed too: it can come back. Only those the relay described are shown
+      if (event.sessionId) {
         applySkyEvent(skySession(event.sessionId, event.at ?? Date.now()), event)
       }
       const simEvent: SimulationEvent = {
@@ -112,11 +159,7 @@ export function useRelayBridge(): BridgeHookResult {
       }
 
       // Always buffer by session (for replay on session switch)
-      if (event.sessionId) {
-        const buf = sessionEventsRef.current.get(event.sessionId) || []
-        buf.push(simEvent)
-        sessionEventsRef.current.set(event.sessionId, buf)
-      }
+      if (event.sessionId) historyOf(event.sessionId).push(simEvent)
 
       // Deliver to pending if session matches (ref is always current).
       // Skip if a session switch is pending — useLayoutEffect will flush
@@ -141,7 +184,6 @@ export function useRelayBridge(): BridgeHookResult {
         dismissedSessionsRef.current.delete(event.sessionId)
         if (saved) {
           describe(saved)
-          applySkyEvent(skySession(saved.id, event.at ?? Date.now()), event)
           setSessions(prev => {
             if (prev.find(s => s.id === saved.id)) return prev
             return [...prev, { ...saved, status: 'active' as const, lastActivityTime: Date.now() }]
@@ -156,9 +198,13 @@ export function useRelayBridge(): BridgeHookResult {
     // races between auto-flush here and save/restore logic there.
     const receiveSession = (message: Exclude<RelayMessage, { type: 'agent-event' | 'agent-event-batch' }>) => {
       if (message.type === 'session-list') {
+        const followed = new Set(message.sessions.map(s => s.id))
+        // A restarted relay may not know them all
+        for (const id of [...sky.keys()]) if (!followed.has(id)) release(id)
+        for (const id of followed) takeUpAgain(id)
         const sessionList = message.sessions.filter(s => !dismissedSessionsRef.current.has(s.id))
         sessionList.forEach(describe)
-        setSessions(sessionList)
+        setSessions(prev => [...prev.filter(s => s.id === releasedRef.current), ...sessionList])
         // Auto-select: prefer active sessions, then most recently active.
         // Only set selection — useLayoutEffect handles flushing events.
         if (!selectedSessionIdRef.current && sessionList.length > 0) {
@@ -168,14 +214,12 @@ export function useRelayBridge(): BridgeHookResult {
             if (aActive !== bActive) return bActive - aActive
             return b.lastActivityTime - a.lastActivityTime
           })
-          const autoId = sorted[0].id
-          sessionSwitchPendingRef.current = true
-          pendingEventsRef.current.length = 0
-          selectedSessionIdRef.current = autoId
-          setSelectedSessionId(autoId)
+          show(sorted[0].id)
         }
       } else if (message.type === 'session-started') {
         const { session } = message
+        dismissedSessionsRef.current.delete(session.id)
+        takeUpAgain(session.id)
         describe(session)
         setSessions(prev => {
           const existing = prev.find(s => s.id === session.id)
@@ -188,14 +232,8 @@ export function useRelayBridge(): BridgeHookResult {
           return [...prev, session]
         })
         // Shown when nothing else is: a session starting elsewhere doesn't take the screen from the
-        // one you look at. Set switch-pending flag to prevent the animation frame from processing
-        // events in the wrong simulation state before useLayoutEffect swaps it.
-        if (!selectedSessionIdRef.current) {
-          sessionSwitchPendingRef.current = true
-          pendingEventsRef.current.length = 0
-          selectedSessionIdRef.current = session.id
-          setSelectedSessionId(session.id)
-        }
+        // one you look at
+        if (!selectedSessionIdRef.current) show(session.id)
       } else if (message.type === 'session-updated') {
         const { sessionId, label, title, cwd, project } = message
         const known = sky.get(sessionId)
@@ -205,12 +243,7 @@ export function useRelayBridge(): BridgeHookResult {
         ))
       } else if (message.type === 'session-removed') {
         const { sessionId } = message
-        sky.delete(sessionId)
-        // The one on screen stays there until you leave it
-        if (sessionId === selectedSessionIdRef.current) return
-        seenUntil.delete(sessionId)
-        sessionEventsRef.current.delete(sessionId)
-        setSessions(prev => prev.filter(s => s.id !== sessionId))
+        if (release(sessionId)) setSessions(prev => prev.filter(s => s.id !== sessionId))
       } else if (message.type === 'session-ended') {
         const { sessionId } = message
         setSessions(prev => prev.map(s =>
@@ -231,7 +264,7 @@ export function useRelayBridge(): BridgeHookResult {
     }
 
     return () => es.close()
-  }, [])
+  }, [forgetEvents, historyOf, holdEvents, show, countNeedsYou])
 
   const consumeEvents = useCallback(() => {
     // Clear in-place so stale closures in animation callbacks
@@ -242,11 +275,14 @@ export function useRelayBridge(): BridgeHookResult {
   /** Switch session selection. Does NOT flush events — call flushSessionEvents
    *  from useLayoutEffect after the simulation state has been saved/swapped. */
   const selectSession = useCallback((sessionId: string | null) => {
-    // Block event delivery to pending until the simulation state is swapped
-    sessionSwitchPendingRef.current = true
-    pendingEventsRef.current.length = 0
-    selectedSessionIdRef.current = sessionId
-    setSelectedSessionId(sessionId)
+    // Nothing to swap, so nothing would lift the block below
+    if (sessionId === selectedSessionIdRef.current) return
+    const released = releasedRef.current
+    if (released) {
+      forgetEvents(released)
+      setSessions(prev => prev.filter(s => s.id !== released))
+    }
+    show(sessionId)
     if (sessionId) {
       setSessionsWithActivity(prev => {
         if (!prev.has(sessionId)) return prev
@@ -255,24 +291,22 @@ export function useRelayBridge(): BridgeHookResult {
         return next
       })
     }
-  }, [])
+  }, [forgetEvents, show])
 
   /** Flush buffered events for the selected session into pending.
    *  Must be called from useLayoutEffect AFTER simulation state is saved/swapped. */
   const flushSessionEvents = useCallback((sessionId: string, fromIndex = 0) => {
     sessionSwitchPendingRef.current = false
-    const buffered = sessionEventsRef.current.get(sessionId) || []
     pendingEventsRef.current.length = 0
-    pendingEventsRef.current.push(...buffered.slice(fromIndex))
+    pendingEventsRef.current.push(...historyOf(sessionId).slice(fromIndex))
     setEventVersion(v => v + 1)
-  }, [])
-
-  const getSessionEventCount = useCallback((sessionId: string): number => {
-    return sessionEventsRef.current.get(sessionId)?.length ?? 0
-  }, [])
+  }, [historyOf])
 
   const removeSession = useCallback((sessionId: string) => {
-    skyRef.current.delete(sessionId)
+    // Out of sight; its summary goes on, for when it comes back
+    const summary = skyRef.current.get(sessionId)
+    if (summary) summary.info = undefined
+    countNeedsYou()
     setSessions(prev => {
       const session = prev.find(s => s.id === sessionId)
       if (session) { dismissedSessionsRef.current.set(sessionId, session) }
@@ -284,7 +318,7 @@ export function useRelayBridge(): BridgeHookResult {
       next.delete(sessionId)
       return next
     })
-  }, [])
+  }, [countNeedsYou])
 
   return {
     pendingEvents: pendingEventsRef.current,
@@ -295,7 +329,8 @@ export function useRelayBridge(): BridgeHookResult {
     selectedSessionIdRef,
     selectSession,
     flushSessionEvents,
-    getSessionEventCount,
+    getSessionHistory: historyOf,
+    restarts,
     sessionsWithActivity,
     removeSession,
     sky: skyRef.current,

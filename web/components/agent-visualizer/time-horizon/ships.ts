@@ -2,6 +2,7 @@
  * Subagents on the time horizon: ships launched from the disk, swinging round the hole while they
  * work, sparking with each request and landing where they returned; and their lanes in the past.
  */
+import { easeInOutCubic } from '@/lib/utils'
 import { runKey, type TimeHorizon } from '@/lib/time-horizon'
 import { getGlowSprite } from '../canvas/render-cache'
 import { DISK_COS, DISK_SIN, SAMPLES, U_NOW, hex, segment, shipColor, spiral, type View } from './shared'
@@ -27,7 +28,6 @@ export function createShips(v: View) {
     for (let i = 0; i < key.length; i++) hsh = (hsh * 31 + key.charCodeAt(i)) >>> 0
     return hsh % 12
   }
-  const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2)
   /** Each ship its own slingshot orbit round the hole: radius, tilt and phase by its place in line */
   function orbitPoint(k: number, now: number): [number, number] {
     const r = 210 + (k % 4) * 40
@@ -86,13 +86,13 @@ export function createShips(v: View) {
       const launch = Math.min(1, (now - (f.launchedAt ?? now)) / LAUNCH_MS)
       if (launch < 1) {
         const from = diskPoint(h, run.start)
-        const e = ease(launch)
+        const e = easeInOutCubic(launch)
         pos = [from[0] + (orbit[0] - from[0]) * e, from[1] + (orbit[1] - from[1]) * e]
       }
       if (f.returnedAt !== undefined) {
         const back = Math.min(1, (now - f.returnedAt) / LAUNCH_MS)
         const to = diskPoint(h, run.end!)
-        const e = ease(back)
+        const e = easeInOutCubic(back)
         pos = [orbit[0] + (to[0] - orbit[0]) * e, orbit[1] + (to[1] - orbit[1]) * e]
         if (back >= 1) {
           f.landed = true
