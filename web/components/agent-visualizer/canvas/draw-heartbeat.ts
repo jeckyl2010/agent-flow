@@ -14,6 +14,7 @@ export function stopReasonColor(stopReason: string): string {
     case 'compaction': return COLORS.dispatch
     case 'max_tokens':
     case 'model_context_window_exceeded':
+    case 'schema_enforcement_failed': // structured output that never matched its schema (after Claude 5.5)
     case 'refusal': return COLORS.error
     default: return COLORS.holoBase
   }
